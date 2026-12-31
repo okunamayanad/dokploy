@@ -8,6 +8,7 @@ FROM base AS deps
 WORKDIR /usr/src/app
 RUN apt-get update && apt-get install -y python3 make g++ git pkg-config libsecret-1-dev && rm -rf /var/lib/apt/lists/*
 
+ENV npm_config_nodedir=/usr/local
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .pnpmfile.cjs ./
 COPY patches ./patches
 COPY apps/api/package.json ./apps/api/

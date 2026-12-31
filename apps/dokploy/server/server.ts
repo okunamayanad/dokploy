@@ -27,6 +27,7 @@ import {
 	setupDirectories,
 	startAgentTunnels,
 } from "@dokploy/server";
+import { PERSONAL_VERSION } from "@dokploy/server/utils/personal-release";
 import type { ViteDevServer } from "vite";
 import { auditHttpRequest } from "@/server/utils/http-audit";
 import { initInactiveAccountsJob } from "@/server/utils/inactive-accounts";
@@ -37,7 +38,6 @@ import { setupDrawerLogsWebSocketServer } from "@/server/wss/drawer-logs";
 import { setupDeploymentLogsWebSocketServer } from "@/server/wss/listen-deployment";
 import { setupSandboxExecWebSocketServer } from "@/server/wss/sandbox-exec";
 import { setupTerminalWebSocketServer } from "@/server/wss/terminal";
-import packageInfo from "../package.json";
 import { DEMO_READ_ONLY_MESSAGE } from "../src/lib/demo";
 import {
 	DOCUMENT_PROPS_ENDPOINT,
@@ -315,7 +315,7 @@ const createUiHandler = async () => {
 };
 
 const main = async () => {
-	console.log("Running DokployVersion: ", packageInfo.version);
+	console.log("Running DokployVersion: ", PERSONAL_VERSION);
 	let handleUi: Awaited<ReturnType<typeof createUiHandler>>;
 
 	const server = isProd ? http.createServer() : getDevServer().server;

@@ -46,7 +46,7 @@ jobs:
 
   publish:
     needs: check
-    if: github.event_name != 'pull_request'
+    if: github.repository == 'Dokploy/dokploy' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

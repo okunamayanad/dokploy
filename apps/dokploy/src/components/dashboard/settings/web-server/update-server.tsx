@@ -178,7 +178,7 @@ export const UpdateServer = ({
 						<p className="text-sm text-muted-foreground">
 							Updating brings the latest features and fixes. Review the{" "}
 							<a
-								href="https://github.com/Dokploy/dokploy/releases"
+								href="https://github.com/okunamayanad/dokploy/releases"
 								target="_blank"
 								rel="noopener"
 								className="inline-flex items-center gap-0.5 text-foreground underline underline-offset-3 hover:text-foreground/80"

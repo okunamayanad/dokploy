@@ -7,9 +7,9 @@ import {
 	OPENAPI_MAX_JSON_BODY_SIZE,
 	validateRequest,
 } from "@dokploy/server";
+import { PERSONAL_VERSION } from "@dokploy/server/utils/personal-release";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { createTRPCContext } from "@/server/api/trpc";
-import packageInfo from "../../package.json";
 import { readBody, sendJson } from "../http";
 import { callTool, toolDefinitions } from "../mcp/tools";
 
@@ -39,7 +39,7 @@ export default async function handler(
 		() => {
 			const mcpServer = new McpServer({
 				name: "dokploy",
-				version: packageInfo.version,
+				version: PERSONAL_VERSION,
 			});
 			// The tools carry their own JSON schemas and checks, so they skip
 			// registerTool and are served by the low-level handlers.

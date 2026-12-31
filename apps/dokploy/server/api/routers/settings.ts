@@ -67,6 +67,10 @@ import {
 import { db } from "@dokploy/server/db";
 import { cronExpressionSchema } from "@dokploy/server/db/validations/cron";
 import { checkPermission } from "@dokploy/server/services/permission";
+import {
+	PERSONAL_IMAGE,
+	PERSONAL_VERSION,
+} from "@dokploy/server/utils/personal-release";
 import { TRPCError } from "@trpc/server";
 import { eq, sql } from "drizzle-orm";
 import { scheduledJobs, scheduleJob } from "node-schedule";
@@ -89,7 +93,6 @@ import {
 } from "@/server/db/schema";
 import { cleanAllDeploymentQueue } from "@/server/queues/queueSetup";
 import { removeJob, schedule } from "@/server/utils/backup";
-import packageInfo from "../../../package.json";
 import { appRouter } from "../root";
 import {
 	adminProcedure,
@@ -147,7 +150,7 @@ export const settingsRouter = createTRPCRouter({
 		if (IS_CLOUD) {
 			return true;
 		}
-		await reloadDockerResource("dokploy", undefined, packageInfo.version);
+		await reloadDockerResource("dokploy");
 		await audit(ctx, {
 			action: "reload",
 			resourceType: "settings",
@@ -676,7 +679,7 @@ export const settingsRouter = createTRPCRouter({
 			return DEFAULT_UPDATE_DATA;
 		}
 
-		return await getUpdateData(packageInfo.version);
+		return await getUpdateData(PERSONAL_VERSION);
 	}),
 	pullUpdateImage: adminProcedure
 		.meta({
@@ -703,8 +706,8 @@ export const settingsRouter = createTRPCRouter({
 				return;
 			}
 
-			const data = await getUpdateData(packageInfo.version);
-			if (!data.updateAvailable || !data.latestVersion) {
+			const data = await getUpdateData(PERSONAL_VERSION);
+			if (!data.updateAvailable || !data.latestVersion || !data.image) {
 				yield {
 					type: "error" as const,
 					message: "No update available.",
@@ -716,7 +719,7 @@ export const settingsRouter = createTRPCRouter({
 			let finished = false;
 			let failure = null as string | null;
 
-			pullDokployImage(data.latestVersion, (progress) => {
+			pullDokployImage(data.image, (progress) => {
 				latest = progress;
 			})
 				.catch((error) => {
@@ -755,14 +758,14 @@ export const settingsRouter = createTRPCRouter({
 			});
 		}
 
-		const data = await getUpdateData(packageInfo.version);
-		if (data.updateAvailable) {
+		const data = await getUpdateData(PERSONAL_VERSION);
+		if (data.updateAvailable && data.image?.startsWith(`${PERSONAL_IMAGE}:`)) {
 			void spawnAsync("docker", [
 				"service",
 				"update",
 				"--force",
 				"--image",
-				`dokploy/dokploy:${data.latestVersion}`,
+				data.image,
 				"dokploy",
 			]);
 			await audit(ctx, {
@@ -776,7 +779,7 @@ export const settingsRouter = createTRPCRouter({
 	}),
 
 	getDokployVersion: protectedProcedure.query(() => {
-		return packageInfo.version;
+		return PERSONAL_VERSION;
 	}),
 	getReleaseTag: protectedProcedure.query(() => {
 		return getDokployImageTag();
@@ -878,7 +881,7 @@ export const settingsRouter = createTRPCRouter({
 			const { generateOpenApiDocument } = await import("@dokploy/trpc-openapi");
 			const openApiDocument = generateOpenApiDocument(appRouter, {
 				title: "tRPC OpenAPI",
-				version: packageInfo.version,
+				version: PERSONAL_VERSION,
 				baseUrl: url,
 				docsUrl: `${url}/settings.getOpenApiDocument`,
 				tags: [
@@ -933,7 +936,7 @@ export const settingsRouter = createTRPCRouter({
 			openApiDocument.info = {
 				title: "Dokploy API",
 				description: "Endpoints for dokploy",
-				version: packageInfo.version,
+				version: PERSONAL_VERSION,
 			};
 
 			// Add security schemes configuration

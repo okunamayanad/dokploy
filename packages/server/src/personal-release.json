@@ -1,0 +1,8 @@
+{
+  "version": "v0.32.1.0",
+  "upstreamVersion": "v0.32.1",
+  "upstreamCommit": "f864942374b81c29e8c19553690b1c7092171267",
+  "canaryCommit": "d18c1102a5f5a9d3b413a7836a6260a84184bbe3",
+  "repository": "okunamayanad/dokploy",
+  "image": "ghcr.io/okunamayanad/dokploy"
+}
