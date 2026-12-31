@@ -64,6 +64,7 @@ COPY --from=prod-deps /prod/app/package.json ./package.json
 COPY --from=build /usr/src/app/apps/dokploy/dist ./dist
 COPY --from=build /usr/src/app/apps/dokploy/dist-server ./dist-server
 COPY --from=build /usr/src/app/apps/dokploy/drizzle ./drizzle
+COPY --from=build /usr/src/app/apps/dokploy/personal-migrations ./personal-migrations
 COPY apps/dokploy/.env.production.example ./.env
 
 EXPOSE 3000

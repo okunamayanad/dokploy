@@ -1,11 +1,18 @@
 import { relations, sql } from "drizzle-orm";
-import { pgTable, text, uniqueIndex } from "drizzle-orm/pg-core";
+import {
+	boolean,
+	check,
+	pgTable,
+	text,
+	uniqueIndex,
+} from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { nanoid } from "nanoid";
 import { z } from "zod";
 import { VALID_BRANCH_REGEX } from "../../utils/git-branch-validation";
 import { VALID_IMAGE_TAG_REGEX } from "../../utils/image-tag";
 import { applications } from "./application";
+import { compose } from "./compose";
 import { deployments } from "./deployment";
 import { domains } from "./domain";
 import { applicationStatus } from "./shared";
@@ -26,15 +33,20 @@ export const previewDeployments = pgTable(
 		pullRequestTitle: text("pullRequestTitle"),
 		pullRequestCommentId: text("pullRequestCommentId"),
 		previewStatus: applicationStatus("previewStatus").notNull().default("idle"),
+		isDeleting: boolean("isDeleting").notNull().default(false),
 		appName: text("appName")
 			.notNull()
 			.$defaultFn(() => generateAppName("preview"))
 			.unique(),
-		applicationId: text("applicationId")
-			.notNull()
-			.references(() => applications.applicationId, {
+		applicationId: text("applicationId").references(
+			() => applications.applicationId,
+			{
 				onDelete: "cascade",
-			}),
+			},
+		),
+		composeId: text("composeId").references(() => compose.composeId, {
+			onDelete: "cascade",
+		}),
 		domainId: text("domainId").references(() => domains.domainId, {
 			onDelete: "cascade",
 		}),
@@ -43,6 +55,10 @@ export const previewDeployments = pgTable(
 			.$defaultFn(() => new Date().toISOString()),
 	},
 	(t) => [
+		check(
+			"preview_deployment_service_check",
+			sql`num_nonnulls(${t.applicationId}, ${t.composeId}) = 1`,
+		),
 		uniqueIndex("preview_deployments_branch_unique")
 			.on(t.applicationId, t.branch)
 			.where(sql`${t.pullRequestId} is null`),
@@ -65,6 +81,11 @@ export const previewDeploymentsRelations = relations(
 			fields: [previewDeployments.applicationId],
 			references: [applications.applicationId],
 		}),
+		compose: one(compose, {
+			fields: [previewDeployments.composeId],
+			references: [compose.composeId],
+		}),
+		domains: many(domains, { relationName: "previewDomains" }),
 	}),
 );
 

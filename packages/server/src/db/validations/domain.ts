@@ -4,7 +4,7 @@ import {
 	VALID_HOSTNAME_REGEX,
 } from "../../utils/hostname-validation";
 
-const domainPath = z
+export const domainPath = z
 	.string()
 	.regex(
 		/^(\/[^`\s$]*)?$/,
