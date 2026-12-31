@@ -2,6 +2,7 @@ import { db } from "@dokploy/server/db";
 import {
 	type apiCreatePreviewDeployment,
 	applications,
+	compose,
 	deployments,
 	organization,
 	previewDeployments,
@@ -18,6 +19,8 @@ import { removeTraefikConfig } from "../utils/traefik/application";
 import { manageDomain, removeDomain } from "../utils/traefik/domain";
 import { removeForwardAuthMiddleware } from "../utils/traefik/forward-auth";
 import { findApplicationById } from "./application";
+import { findComposeById } from "./compose";
+import { removePreviewCompose } from "./compose-preview";
 import { removeDeploymentsByPreviewDeploymentId } from "./deployment";
 import { createDomain, findDomainById, updateDomainById } from "./domain";
 import { commentPreviewStatus } from "./github";
@@ -25,11 +28,19 @@ import { getWebServerSettings } from "./web-server-settings";
 
 export type PreviewDeployment = typeof previewDeployments.$inferSelect;
 
+export const isPrimaryPreviewDomain = async (domainId: string) =>
+	!!(await db.query.previewDeployments.findFirst({
+		where: eq(previewDeployments.domainId, domainId),
+		columns: { previewDeploymentId: true },
+	}));
+
 const lookupPreviewDeployment = (previewDeploymentId: string) =>
 	db.query.previewDeployments.findFirst({
 		where: eq(previewDeployments.previewDeploymentId, previewDeploymentId),
 		with: {
 			domain: true,
+			domains: true,
+			compose: { columns: { composeId: true, serverId: true } },
 			application: {
 				columns: {
 					applicationId: true,
@@ -43,14 +54,14 @@ const lookupPreviewDeployment = (previewDeploymentId: string) =>
 export const findPreviewDeploymentById = async (
 	previewDeploymentId: string,
 ) => {
-	const application = await lookupPreviewDeployment(previewDeploymentId);
-	if (!application) {
+	const preview = await lookupPreviewDeployment(previewDeploymentId);
+	if (!preview) {
 		throw new TRPCError({
 			code: "NOT_FOUND",
 			message: "Preview Deployment not found",
 		});
 	}
-	return application;
+	return preview;
 };
 
 type PreviewTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
@@ -92,7 +103,20 @@ export const removePreviewDeployment = async (previewDeploymentId: string) => {
 	try {
 		const preview = await lookupPreviewDeployment(previewDeploymentId);
 		if (!preview) return;
+		if (preview.composeId) {
+			await updatePreviewDeployment(previewDeploymentId, { isDeleting: true });
+			await removePreviewCompose(preview);
+			await removeDeploymentsByPreviewDeploymentId(
+				preview,
+				preview.compose?.serverId ?? null,
+			);
+			await db
+				.delete(previewDeployments)
+				.where(eq(previewDeployments.previewDeploymentId, previewDeploymentId));
+			return preview;
+		}
 
+		if (!preview.applicationId) throw new Error("Preview application missing");
 		const application = await findApplicationById(preview.applicationId);
 		application.appName = preview.appName;
 		const docker = await getRemoteDocker(application.serverId);
@@ -198,6 +222,7 @@ export const findPreviewDeploymentsByApplicationId = async (
 				orderBy: desc(deployments.createdAt),
 			},
 			domain: true,
+			domains: true,
 		},
 	});
 	return deploymentsList;
@@ -213,17 +238,39 @@ export const createPreviewDeployment = async (
 	input: Pick<
 		typeof previewDeployments.$inferInsert,
 		| "applicationId"
+		| "composeId"
 		| "branch"
 		| "imageTag"
 		| "pullRequestId"
 		| "pullRequestNumber"
 		| "pullRequestTitle"
 		| "pullRequestURL"
-	>,
+	> &
+		(
+			| { applicationId: string; composeId?: never }
+			| { composeId: string; applicationId?: never }
+		),
 ) => {
-	const application = await findApplicationById(input.applicationId);
+	const application = input.composeId
+		? await findComposeById(input.composeId)
+		: await findApplicationById(input.applicationId!);
+	if (
+		input.composeId &&
+		(!("previewServiceName" in application) ||
+			application.sourceType !== "github" ||
+			application.composeType !== "docker-compose" ||
+			!application.githubId ||
+			!application.previewServiceName?.trim() ||
+			!input.pullRequestId ||
+			!input.pullRequestNumber)
+	)
+		throw new TRPCError({
+			code: "BAD_REQUEST",
+			message:
+				"Compose previews require a GitHub pull request and a primary service",
+		});
 	// Swarm service names and DNS labels stop at 63 characters, and sslip.io domains append the server IP.
-	const appName = `preview-${application.appName.slice(0, 32)}-${generatePassword(6)}`;
+	const appName = `preview-${application.appName.slice(0, input.composeId ? 31 : 32)}-${generatePassword(6)}`;
 
 	const org = await db.query.organization.findFirst({
 		where: eq(organization.id, application.environment.project.organizationId),
@@ -237,15 +284,25 @@ export const createPreviewDeployment = async (
 
 	const previewDeployment = await db.transaction(async (tx) => {
 		// Locking the application keeps simultaneous requests from all passing the limit check.
-		await tx
-			.select({ id: applications.applicationId })
-			.from(applications)
-			.where(eq(applications.applicationId, input.applicationId))
-			.for("no key update");
+		if (input.composeId) {
+			await tx
+				.select({ id: compose.composeId })
+				.from(compose)
+				.where(eq(compose.composeId, input.composeId))
+				.for("no key update");
+		} else {
+			await tx
+				.select({ id: applications.applicationId })
+				.from(applications)
+				.where(eq(applications.applicationId, input.applicationId!))
+				.for("no key update");
+		}
 		const limit = application.previewLimit ?? 3;
 		const total = await tx.$count(
 			previewDeployments,
-			eq(previewDeployments.applicationId, input.applicationId),
+			input.composeId
+				? eq(previewDeployments.composeId, input.composeId)
+				: eq(previewDeployments.applicationId, input.applicationId!),
 		);
 		if (total >= limit) {
 			throw new TRPCError({
@@ -273,12 +330,20 @@ export const createPreviewDeployment = async (
 			customCertResolver: application.previewCustomCertResolver,
 			domainType: "preview",
 			previewDeploymentId: previewDeployment.previewDeploymentId,
-			forwardAuthEnabled: application.previewForwardAuthEnabled,
+			forwardAuthEnabled:
+				"previewForwardAuthEnabled" in application
+					? application.previewForwardAuthEnabled
+					: false,
+			serviceName:
+				"previewServiceName" in application
+					? application.previewServiceName
+					: undefined,
 		});
 
 		application.appName = appName;
 
-		await manageDomain(application, newDomain);
+		if ("applicationId" in application)
+			await manageDomain(application, newDomain);
 
 		await db
 			.update(previewDeployments)
@@ -293,16 +358,19 @@ export const createPreviewDeployment = async (
 			);
 
 		// The SSO toggle and allowlist skip previews without a linked domain, so catch a change made while this one was being created.
-		const current = await db.query.applications.findFirst({
-			where: eq(applications.applicationId, input.applicationId),
-			columns: {
-				previewForwardAuthEnabled: true,
-				ssoAllowedEmails: true,
-				ssoAllowedGroups: true,
-				ssoAllowedEmailDomains: true,
-			},
-		});
-		if (current) {
+		const current = !input.composeId
+			? await db.query.applications.findFirst({
+					where: eq(applications.applicationId, input.applicationId!),
+					columns: {
+						previewForwardAuthEnabled: true,
+						ssoAllowedEmails: true,
+						ssoAllowedGroups: true,
+						ssoAllowedEmailDomains: true,
+					},
+				})
+			: null;
+		if (current && "applicationId" in application) {
+			const applicationRecord = application;
 			const allowlistChanged = (
 				[
 					"ssoAllowedEmails",
@@ -311,22 +379,32 @@ export const createPreviewDeployment = async (
 				] as const
 			).some(
 				(key) =>
-					JSON.stringify(current[key]) !== JSON.stringify(application[key]),
+					JSON.stringify(current[key]) !==
+					JSON.stringify(applicationRecord[key]),
 			);
-			Object.assign(application, current);
+			Object.assign(applicationRecord, current);
 			if (current.previewForwardAuthEnabled !== newDomain.forwardAuthEnabled) {
 				await applyPreviewForwardAuth(
-					application,
+					applicationRecord,
 					newDomain.domainId,
 					current.previewForwardAuthEnabled,
 				);
 			} else if (allowlistChanged && newDomain.forwardAuthEnabled) {
-				await manageDomain(application, newDomain);
+				await manageDomain(applicationRecord, newDomain);
 			}
 		}
 
-		const preview = { ...previewDeployment, domain: newDomain };
+		const preview = {
+			...previewDeployment,
+			domain: newDomain,
+			domainId: newDomain.domainId,
+		};
 		await commentPreviewStatus(application, preview, "initializing");
+		if (input.composeId)
+			return (
+				(await ensurePreviewTemplateDomains(preview.previewDeploymentId)) ??
+				preview
+			);
 		return preview;
 	} catch (error) {
 		await removePreviewDeployment(previewDeployment.previewDeploymentId).catch(
@@ -407,9 +485,16 @@ export const findPreviewDeploymentsByPullRequestIdForGithub = async (
 ) => {
 	const rows = await db.query.previewDeployments.findMany({
 		where: eq(previewDeployments.pullRequestId, pullRequestId),
-		with: { application: { columns: { githubId: true } } },
+		with: {
+			application: { columns: { githubId: true } },
+			compose: { columns: { githubId: true } },
+		},
 	});
-	return rows.filter((row) => row.application?.githubId === githubId);
+	return rows.filter(
+		(row) =>
+			row.application?.githubId === githubId ||
+			row.compose?.githubId === githubId,
+	);
 };
 
 export const findPreviewDeploymentByApplicationId = async (
@@ -426,11 +511,34 @@ export const findPreviewDeploymentByApplicationId = async (
 	return previewDeploymentResult;
 };
 
+export const findPreviewDeploymentsByComposeId = async (composeId: string) =>
+	db.query.previewDeployments.findMany({
+		where: eq(previewDeployments.composeId, composeId),
+		orderBy: desc(previewDeployments.createdAt),
+		with: {
+			deployments: { orderBy: desc(deployments.createdAt) },
+			domain: true,
+			domains: true,
+		},
+	});
+
+export const findPreviewDeploymentByComposeId = async (
+	composeId: string,
+	pullRequestId: string,
+) =>
+	db.query.previewDeployments.findFirst({
+		where: and(
+			eq(previewDeployments.composeId, composeId),
+			eq(previewDeployments.pullRequestId, pullRequestId),
+		),
+	});
+
 const generateWildcardDomain = async (
 	baseDomain: string,
 	appName: string,
 	serverIp: string,
-	_userId: string,
+	_userId?: string,
+	servicePrefix?: string,
 ): Promise<string> => {
 	if (!baseDomain.startsWith("*.")) {
 		throw new TRPCError({
@@ -438,7 +546,7 @@ const generateWildcardDomain = async (
 			message: 'The preview wildcard domain must start with "*."',
 		});
 	}
-	const hash = `${appName}`;
+	let hash = `${appName}`;
 	if (baseDomain.includes("sslip.io")) {
 		let ip = "";
 
@@ -456,11 +564,88 @@ const generateWildcardDomain = async (
 		}
 
 		const slugIp = ip.replaceAll(".", "-");
-		return baseDomain.replace(
-			"*",
-			`${hash}${slugIp === "" ? "" : `-${slugIp}`}`,
-		);
+		const ipSuffix = slugIp === "" ? "" : `-${slugIp}`;
+		if (servicePrefix) {
+			// DNS labels are limited to 63 characters. sslip.io adds the encoded
+			// server IP to the same label, so reserve room for that suffix.
+			const labelLimit = 63 - ipSuffix.length;
+			hash = getPreviewDomainLabel(servicePrefix, appName, labelLimit);
+		}
+		return baseDomain.replace("*", `${hash}${ipSuffix}`);
 	}
 
+	if (servicePrefix) hash = getPreviewDomainLabel(servicePrefix, appName);
 	return baseDomain.replace("*", hash);
+};
+
+export const generatePreviewWildcardDomain = generateWildcardDomain;
+
+export const getPreviewDomainLabel = (
+	serviceName: string,
+	appName: string,
+	labelLimit = 63,
+) => {
+	// A full-length existing preview plus a 15-character IPv4 address can
+	// leave no room for the service. Keep the unique end of the preview name.
+	const suffix =
+		appName.length + 2 > labelLimit
+			? appName.slice(-(labelLimit - 9))
+			: appName;
+	const maxLength = labelLimit - suffix.length - 1;
+	if (maxLength < 1)
+		throw new Error("Preview app name is too long for an additional domain");
+	const slug =
+		serviceName
+			.toLowerCase()
+			.replace(/[^a-z0-9-]/g, "-")
+			.replace(/-+/g, "-")
+			.replace(/^-|-$/g, "")
+			.slice(0, maxLength)
+			.replace(/-+$/g, "") || "service".slice(0, maxLength);
+	return `${slug}-${suffix}`;
+};
+
+export const ensurePreviewTemplateDomains = async (
+	previewDeploymentId: string,
+) => {
+	const preview = await findPreviewDeploymentById(previewDeploymentId);
+	if (!preview.composeId) return preview;
+	if (preview.isDeleting)
+		throw new TRPCError({
+			code: "CONFLICT",
+			message: "Preview deletion is in progress",
+		});
+	const compose = await findComposeById(preview.composeId);
+	const previewDomains = [...(preview.domains ?? [])];
+	const names = new Set(previewDomains.map((domain) => domain.serviceName));
+	const hosts = new Set(
+		previewDomains.map((domain) => domain.host.toLowerCase()),
+	);
+	for (const template of compose.previewDomains ?? []) {
+		if (names.has(template.serviceName)) continue;
+		const generated = await generatePreviewWildcardDomain(
+			compose.previewWildcard || "*.sslip.io",
+			preview.appName,
+			compose.server?.ipAddress || "",
+			undefined,
+			template.serviceName,
+		);
+		// Different service names can normalize to the same DNS slug. Keep the
+		// original host stable, including its sslip.io IP and random preview suffix.
+		let host = generated;
+		for (let index = 2; hosts.has(host.toLowerCase()); index++) {
+			const prefix = `${index}-`;
+			host = prefix + generated.slice(prefix.length);
+		}
+		hosts.add(host.toLowerCase());
+		const domain = await createDomain({
+			...template,
+			host,
+			domainType: "preview",
+			previewDeploymentId,
+		});
+		previewDomains.push(domain);
+		names.add(template.serviceName);
+	}
+	return { ...preview, domains: previewDomains };
 };

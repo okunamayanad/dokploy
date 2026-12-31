@@ -16,6 +16,7 @@ import {
 	findComposeById,
 	findDomainsByComposeId,
 	findEnvironmentById,
+	findPreviewDeploymentsByComposeId,
 	findProjectById,
 	findServerById,
 	getAccessibleServerIds,
@@ -31,6 +32,7 @@ import {
 	removeComposeDirectory,
 	removeDeploymentsByComposeId,
 	removeDomainById,
+	removePreviewDeployment,
 	startCompose,
 	stopCompose,
 	updateCompose,
@@ -46,13 +48,13 @@ import {
 	checkServiceAccess,
 	checkServiceCreationAccess,
 	checkServicePermissionAndAccess,
+	composePreviewViolation,
 	findMemberByUserId,
 	getDomainRestriction,
 	hasPermission,
 	isDomainAllowed,
 	templateDomainInput,
 } from "@dokploy/server/services/permission";
-
 import {
 	type CompleteTemplate,
 	fetchTemplateFiles,
@@ -88,6 +90,7 @@ import {
 	killDockerBuild,
 	myQueue,
 } from "@/server/queues/queueSetup";
+import { cancelWaitingPreviewJobs } from "@/server/services/preview-deployment";
 import { cancelDeployment, deploy } from "@/server/utils/deploy";
 import { containerBelongsToService } from "@/server/wss/container-ownership";
 import { generatePassword } from "@/templates/utils";
@@ -217,11 +220,56 @@ export const composeRouter = createTRPCRouter({
 			await checkServicePermissionAndAccess(ctx, input.composeId, {
 				service: ["create"],
 			});
+			const current = await findComposeById(input.composeId);
+			const settings = { ...current, ...input };
+			if (
+				input.previewDomains !== undefined ||
+				input.previewServiceName !== undefined
+			) {
+				if (
+					settings.previewDomains.some(
+						(template) => template.serviceName === settings.previewServiceName,
+					)
+				)
+					throw new TRPCError({
+						code: "BAD_REQUEST",
+						message:
+							"Additional domains must use a different service than the primary",
+					});
+			}
+			if (settings.isPreviewDeploymentsActive) {
+				if (
+					settings.sourceType !== "github" ||
+					settings.composeType !== "docker-compose" ||
+					!settings.githubId ||
+					!settings.previewServiceName?.trim()
+				)
+					throw new TRPCError({
+						code: "BAD_REQUEST",
+						message:
+							"Preview deployments require Docker Compose, a GitHub provider, and a preview service name",
+					});
+				if (
+					settings.previewCertificateType === "custom" &&
+					!settings.previewCustomCertResolver?.trim()
+				)
+					throw new TRPCError({
+						code: "BAD_REQUEST",
+						message: "A custom certificate resolver is required",
+					});
+				if (
+					input.isPreviewDeploymentsActive ||
+					Object.keys(input).some((key) => key.startsWith("preview"))
+				) {
+					const message = composePreviewViolation(
+						await getDomainRestriction(ctx),
+						settings,
+					);
+					if (message) throw new TRPCError({ code: "FORBIDDEN", message });
+				}
+			}
 			await assertServiceCredentialAccess(ctx.session, input);
-			await assertRepositorySourceAllowed(
-				input,
-				await findComposeById(input.composeId),
-			);
+			await assertRepositorySourceAllowed(input, current);
 			const updated = await updateCompose(input.composeId, input);
 			await audit(ctx, {
 				action: "update",
@@ -272,6 +320,12 @@ export const composeRouter = createTRPCRouter({
 					code: "UNAUTHORIZED",
 					message: "You are not authorized to delete this compose",
 				});
+			}
+
+			const previews = await findPreviewDeploymentsByComposeId(input.composeId);
+			for (const preview of previews) {
+				cancelWaitingPreviewJobs(preview.previewDeploymentId);
+				await removePreviewDeployment(preview.previewDeploymentId);
 			}
 
 			const result = await db

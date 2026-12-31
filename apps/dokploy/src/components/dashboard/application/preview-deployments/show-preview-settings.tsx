@@ -1,7 +1,11 @@
+import {
+	previewDomainsSchema,
+	validatePreviewDomainPrimary,
+} from "@dokploy/server/db/validations/preview-domain";
 import { standardSchemaResolver as zodResolver } from "@hookform/resolvers/standard-schema";
 import { Eye, EyeOff, Settings2, X } from "lucide-react";
 import { type CSSProperties, useEffect, useState } from "react";
-import { useForm, useFormContext } from "react-hook-form";
+import { useFieldArray, useForm, useFormContext } from "react-hook-form";
 import { toast } from "sonner";
 import { z } from "zod";
 import { CodeEditor } from "~/components/shared/code-editor";
@@ -19,6 +23,7 @@ import {
 import {
 	Form,
 	FormControl,
+	FormDescription,
 	FormField,
 	FormItem,
 	FormLabel,
@@ -34,6 +39,7 @@ import {
 } from "~/components/ui/select";
 import { Switch } from "~/components/ui/switch";
 import { api } from "~/utils/api";
+import { PreviewServiceSelect } from "./preview-service-select";
 
 const schema = z
 	.object({
@@ -41,8 +47,10 @@ const schema = z
 		buildArgs: z.string(),
 		buildSecrets: z.string(),
 		wildcardDomain: z.string(),
-		port: z.number(),
-		previewLimit: z.number(),
+		port: z.number().int().min(1).max(65535),
+		previewLimit: z.number().int().min(1),
+		previewServiceName: z.string().trim().optional(),
+		previewDomains: previewDomainsSchema,
 		previewLabels: z.array(z.string()).optional(),
 		previewHttps: z.boolean(),
 		previewPath: z.string(),
@@ -51,6 +59,7 @@ const schema = z
 		previewRequireCollaboratorPermissions: z.boolean(),
 		previewIsolatedVolumes: z.boolean(),
 	})
+	.superRefine(validatePreviewDomainPrimary)
 	.superRefine((input, ctx) => {
 		if (
 			input.previewCertificateType === "custom" &&
@@ -66,25 +75,42 @@ const schema = z
 
 type Schema = z.infer<typeof schema>;
 
-interface Props {
-	applicationId: string;
-}
+export type PreviewTarget =
+	| { applicationId: string; composeId?: never }
+	| { composeId: string; applicationId?: never };
 
-export const ShowPreviewSettings = ({ applicationId }: Props) => {
+export const ShowPreviewSettings = ({
+	applicationId,
+	composeId,
+}: PreviewTarget) => {
 	const [isOpen, setIsOpen] = useState(false);
 	const [isEnabled, setIsEnabled] = useState(false);
-	const { mutateAsync: updateApplication, isPending } =
+	const application = api.application.one.useQuery(
+		{ applicationId: applicationId ?? "" },
+		{ enabled: !!applicationId },
+	);
+	const compose = api.compose.one.useQuery(
+		{ composeId: composeId ?? "" },
+		{ enabled: !!composeId },
+	);
+	const { data, refetch } = composeId ? compose : application;
+	const { mutateAsync: updateApplication, isPending: appPending } =
 		api.application.update.useMutation();
-
-	const { data, refetch } = api.application.one.useQuery({ applicationId });
+	const { mutateAsync: updateCompose, isPending: composePending } =
+		api.compose.update.useMutation();
+	const isPending = appPending || composePending;
 	const { data: haveValidLicense } =
 		api.licenseKey.haveValidLicenseKey.useQuery();
 	const { mutateAsync: setPreviewForwardAuth, isPending: isSettingSso } =
 		api.forwardAuth.setPreviewEnabled.useMutation();
 
-	const form = useForm<Schema>({
+	const form = useForm<z.input<typeof schema>, unknown, Schema>({
 		defaultValues: {
 			env: "",
+			buildArgs: "",
+			buildSecrets: "",
+			previewDomains: [],
+			previewServiceName: "",
 			wildcardDomain: "*.sslip.io",
 			port: 3000,
 			previewLimit: 3,
@@ -98,6 +124,14 @@ export const ShowPreviewSettings = ({ applicationId }: Props) => {
 		resolver: zodResolver(schema),
 	});
 
+	const templates = useFieldArray({
+		control: form.control,
+		name: "previewDomains",
+	});
+	const { data: services } = api.compose.loadServices.useQuery(
+		{ composeId: composeId || "", type: "cache" },
+		{ enabled: isOpen && !!composeId, retry: false },
+	);
 	const previewHttps = form.watch("previewHttps");
 	const wildcardDomain = form.watch("wildcardDomain");
 	const isTraefikMeDomain = wildcardDomain?.includes("sslip.io") || false;
@@ -112,8 +146,8 @@ export const ShowPreviewSettings = ({ applicationId }: Props) => {
 		if (data && !isDirty) {
 			form.reset({
 				env: data.previewEnv || "",
-				buildArgs: data.previewBuildArgs || "",
-				buildSecrets: data.previewBuildSecrets || "",
+				buildArgs: application.data?.previewBuildArgs || "",
+				buildSecrets: application.data?.previewBuildSecrets || "",
 				wildcardDomain: data.previewWildcard || "*.sslip.io",
 				port: data.previewPort || 3000,
 				previewLabels: data.previewLabels || [],
@@ -124,20 +158,27 @@ export const ShowPreviewSettings = ({ applicationId }: Props) => {
 				previewCustomCertResolver: data.previewCustomCertResolver || "",
 				previewRequireCollaboratorPermissions:
 					data.previewRequireCollaboratorPermissions ?? true,
-				previewIsolatedVolumes: data.previewIsolatedVolumes,
+				previewIsolatedVolumes:
+					application.data?.previewIsolatedVolumes ?? true,
+				previewServiceName: compose.data?.previewServiceName ?? "",
+				previewDomains: compose.data?.previewDomains ?? [],
 			});
 		}
 	}, [data, isDirty]);
 
 	const onSubmit = async (formData: Schema) => {
-		updateApplication({
+		if (composeId && !formData.previewServiceName) {
+			form.setError("previewServiceName", {
+				message: "Choose the primary Compose service",
+			});
+			return;
+		}
+		const shared = {
 			previewEnv: formData.env,
-			previewBuildArgs: formData.buildArgs,
-			previewBuildSecrets: formData.buildSecrets,
+
 			previewWildcard: formData.wildcardDomain,
 			previewPort: formData.port,
 			previewLabels: formData.previewLabels,
-			applicationId,
 			previewLimit: formData.previewLimit,
 			previewHttps: formData.previewHttps,
 			previewPath: formData.previewPath,
@@ -145,8 +186,23 @@ export const ShowPreviewSettings = ({ applicationId }: Props) => {
 			previewCustomCertResolver: formData.previewCustomCertResolver,
 			previewRequireCollaboratorPermissions:
 				formData.previewRequireCollaboratorPermissions,
-			previewIsolatedVolumes: formData.previewIsolatedVolumes,
-		})
+		};
+		const save = composeId
+			? updateCompose({
+					...shared,
+					composeId,
+					previewServiceName: formData.previewServiceName,
+					previewDomains: formData.previewDomains,
+					isPreviewDeploymentsActive: isEnabled,
+				})
+			: updateApplication({
+					...shared,
+					applicationId: applicationId!,
+					previewBuildArgs: formData.buildArgs,
+					previewBuildSecrets: formData.buildSecrets,
+					previewIsolatedVolumes: formData.previewIsolatedVolumes,
+				});
+		await save
 			.then(() => {
 				toast.success("Preview deployments settings updated");
 				form.reset(formData);
@@ -158,7 +214,16 @@ export const ShowPreviewSettings = ({ applicationId }: Props) => {
 			});
 	};
 	return (
-		<Dialog open={isOpen} onOpenChange={setIsOpen}>
+		<Dialog
+			open={isOpen}
+			onOpenChange={(open) => {
+				if (open && composeId) {
+					form.reset();
+					setIsEnabled(data?.isPreviewDeploymentsActive ?? false);
+				}
+				setIsOpen(open);
+			}}
+		>
 			<DialogTrigger asChild>
 				<Button variant="outline" size="sm">
 					<Settings2 className="size-3.5" />
@@ -180,12 +245,16 @@ export const ShowPreviewSettings = ({ applicationId }: Props) => {
 								<>
 									<ToggleRow
 										title="Deploy pull requests"
-										description="Create a preview for every pull request automatically."
+										description="Create previews automatically when pull requests match these rules."
 										checked={isEnabled}
 										onCheckedChange={(checked) => {
+											if (composeId) {
+												setIsEnabled(checked);
+												return;
+											}
 											updateApplication({
 												isPreviewDeploymentsActive: checked,
-												applicationId,
+												applicationId: applicationId!,
 											})
 												.then(() => {
 													refetch();
@@ -214,42 +283,207 @@ export const ShowPreviewSettings = ({ applicationId }: Props) => {
 									/>
 								</>
 							)}
-							<FormField
-								control={form.control}
-								name="previewIsolatedVolumes"
-								render={({ field }) => (
+							{!composeId && (
+								<FormField
+									control={form.control}
+									name="previewIsolatedVolumes"
+									render={({ field }) => (
+										<ToggleRow
+											title="Isolated volumes"
+											description="Each preview gets its own empty volumes and skips bind mounts. When off, previews share the application's data."
+											checked={field.value}
+											onCheckedChange={field.onChange}
+										/>
+									)}
+								/>
+							)}{" "}
+							{applicationId &&
+								(haveValidLicense ||
+									application.data?.previewForwardAuthEnabled) && (
 									<ToggleRow
-										title="Isolated volumes"
-										description="Each preview gets its own empty volumes and skips bind mounts. When off, previews share the application's data."
-										checked={field.value}
-										onCheckedChange={field.onChange}
+										title="Protect with SSO"
+										description="Visitors log in through your identity provider."
+										checked={
+											application.data?.previewForwardAuthEnabled ?? false
+										}
+										disabled={isSettingSso}
+										onCheckedChange={(checked) => {
+											setPreviewForwardAuth({ applicationId, enabled: checked })
+												.then(() => {
+													refetch();
+													toast.success(
+														checked
+															? "SSO enabled for preview deployments"
+															: "SSO disabled for preview deployments",
+													);
+												})
+												.catch((error) => {
+													toast.error(error.message);
+												});
+										}}
 									/>
 								)}
-							/>
-							{(haveValidLicense || data?.previewForwardAuthEnabled) && (
-								<ToggleRow
-									title="Protect with SSO"
-									description="Visitors log in through your identity provider."
-									checked={data?.previewForwardAuthEnabled ?? false}
-									disabled={isSettingSso}
-									onCheckedChange={(checked) => {
-										setPreviewForwardAuth({ applicationId, enabled: checked })
-											.then(() => {
-												refetch();
-												toast.success(
-													checked
-														? "SSO enabled for preview deployments"
-														: "SSO disabled for preview deployments",
-												);
-											})
-											.catch((error) => {
-												toast.error(error.message);
-											});
-									}}
-								/>
-							)}
 						</div>
 
+						{composeId && (
+							<FormField
+								control={form.control}
+								name="previewServiceName"
+								render={({ field }) => (
+									<FormItem>
+										<FormLabel>Compose Service</FormLabel>
+										<PreviewServiceSelect
+											services={services}
+											value={field.value}
+											onChange={field.onChange}
+										/>
+										<FormDescription>
+											The service name in your Compose file to expose at the
+											preview URL.
+										</FormDescription>
+										<FormMessage />
+									</FormItem>
+								)}
+							/>
+						)}
+						{composeId && (
+							<div className="flex flex-col gap-4">
+								<h3>Additional service domains</h3>
+								<p className="text-sm text-muted-foreground">
+									New domains appear on the next deployment. Existing domains
+									keep their settings.
+								</p>
+								{templates.fields.map((template, index) => (
+									<div
+										key={template.id}
+										className="grid grid-cols-2 gap-4 rounded-lg border p-4"
+									>
+										<FormField
+											control={form.control}
+											name={`previewDomains.${index}.serviceName`}
+											render={({ field }) => (
+												<FormItem>
+													<FormLabel>Service</FormLabel>
+													<PreviewServiceSelect
+														services={services}
+														value={field.value}
+														onChange={field.onChange}
+													/>
+													<FormMessage />
+												</FormItem>
+											)}
+										/>
+										<FormField
+											control={form.control}
+											name={`previewDomains.${index}.port`}
+											render={({ field }) => (
+												<FormItem>
+													<FormLabel>Port</FormLabel>
+													<FormControl>
+														<NumberInput {...field} />
+													</FormControl>
+													<FormMessage />
+												</FormItem>
+											)}
+										/>
+										<FormField
+											control={form.control}
+											name={`previewDomains.${index}.path`}
+											render={({ field }) => (
+												<FormItem>
+													<FormLabel>Path</FormLabel>
+													<FormControl>
+														<Input {...field} />
+													</FormControl>
+													<FormMessage />
+												</FormItem>
+											)}
+										/>
+										<FormField
+											control={form.control}
+											name={`previewDomains.${index}.https`}
+											render={({ field }) => (
+												<FormItem>
+													<FormLabel>HTTPS</FormLabel>
+													<FormControl>
+														<Switch
+															checked={field.value}
+															onCheckedChange={field.onChange}
+														/>
+													</FormControl>
+													<FormMessage />
+												</FormItem>
+											)}
+										/>
+										<FormField
+											control={form.control}
+											name={`previewDomains.${index}.certificateType`}
+											render={({ field }) => (
+												<FormItem>
+													<FormLabel>Certificate provider</FormLabel>
+													<Select
+														value={field.value}
+														onValueChange={field.onChange}
+													>
+														<FormControl>
+															<SelectTrigger>
+																<SelectValue />
+															</SelectTrigger>
+														</FormControl>
+														<SelectContent>
+															<SelectItem value="none">None</SelectItem>
+															<SelectItem value="letsencrypt">
+																Let's Encrypt
+															</SelectItem>
+															<SelectItem value="custom">Custom</SelectItem>
+														</SelectContent>
+													</Select>
+													<FormMessage />
+												</FormItem>
+											)}
+										/>
+										{form.watch(`previewDomains.${index}.certificateType`) ===
+											"custom" && (
+											<FormField
+												control={form.control}
+												name={`previewDomains.${index}.customCertResolver`}
+												render={({ field }) => (
+													<FormItem>
+														<FormLabel>Custom resolver</FormLabel>
+														<FormControl>
+															<Input {...field} value={field.value || ""} />
+														</FormControl>
+														<FormMessage />
+													</FormItem>
+												)}
+											/>
+										)}
+										<Button
+											type="button"
+											variant="ghost"
+											onClick={() => templates.remove(index)}
+										>
+											Remove domain
+										</Button>
+									</div>
+								))}
+								<Button
+									type="button"
+									variant="outline"
+									onClick={() =>
+										templates.append({
+											serviceName: "",
+											port: 3000,
+											path: "/",
+											https: false,
+											certificateType: "none",
+										})
+									}
+								>
+									Add service domain
+								</Button>
+							</div>
+						)}
 						<div className="grid gap-4 sm:grid-cols-2">
 							<FormField
 								control={form.control}
@@ -433,7 +667,7 @@ export const ShowPreviewSettings = ({ applicationId }: Props) => {
 							placeholder={"NODE_ENV=production\nPORT=3000"}
 						/>
 						{data?.sourceType !== "docker" &&
-							data?.buildType === "dockerfile" && (
+							application.data?.buildType === "dockerfile" && (
 								<>
 									<EnvEditor
 										name="buildArgs"

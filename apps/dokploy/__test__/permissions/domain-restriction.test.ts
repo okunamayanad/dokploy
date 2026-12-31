@@ -13,6 +13,7 @@ vi.mock("@dokploy/server/services/proprietary/license-key", () => ({
 
 const {
 	assertDomainAllowed,
+	composePreviewViolation,
 	assertNoTraefikLabels,
 	getDomainRestriction,
 	matchesDomainPattern,
@@ -175,5 +176,39 @@ describe("stripTraefikLabels", () => {
 			stripTraefikLabels({ "traefik.enable": "true", "com.example": "1" }),
 		).toEqual({ "com.example": "1" });
 		expect(stripTraefikLabels(null)).toBeNull();
+	});
+});
+
+describe("Compose preview role restrictions", () => {
+	const role = { patterns: ["*.lab.acme.com"], requireHttps: true };
+	const allowed = {
+		previewWildcard: "*.lab.acme.com",
+		previewHttps: true,
+		previewPath: "/",
+		previewDomains: [{ https: true, path: "/api" }],
+	};
+	it("applies wildcard and HTTPS limits to the primary and every template", () => {
+		expect(composePreviewViolation(role, allowed)).toBeNull();
+		expect(
+			composePreviewViolation(role, { ...allowed, previewWildcard: null }),
+		).toMatch(/wildcards/);
+		expect(
+			composePreviewViolation(role, { ...allowed, previewHttps: false }),
+		).toMatch(/HTTPS/);
+		expect(
+			composePreviewViolation(role, {
+				...allowed,
+				previewDomains: [
+					...allowed.previewDomains,
+					{ https: false, path: "/" },
+				],
+			}),
+		).toMatch(/HTTPS/);
+		expect(
+			composePreviewViolation(role, {
+				...allowed,
+				previewDomains: [{ https: true, path: "/$host" }],
+			}),
+		).toMatch(/path/);
 	});
 });

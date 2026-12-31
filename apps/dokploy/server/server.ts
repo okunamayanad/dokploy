@@ -328,6 +328,26 @@ const main = async () => {
 			}
 			try {
 				const url = new URL(req.url ?? "/", "http://localhost");
+				// Preserve bookmarks to the personal Compose preview tab from the Pages router.
+				if (
+					req.method === "GET" &&
+					url.searchParams.get("tab") === "previews"
+				) {
+					const legacy = url.pathname.match(
+						/^\/dashboard\/project\/([\w-]+)\/environment\/([\w-]+)\/services\/compose\/([\w-]+)\/?$/,
+					);
+					if (legacy) {
+						const [, project, environmentId, service] = legacy;
+						const query = new URLSearchParams({
+							environmentId: environmentId!,
+							service: service!,
+							tab: "preview-deployments",
+						});
+						res.writeHead(302, { Location: `/project/${project}?${query}` });
+						res.end();
+						return;
+					}
+				}
 				const getMetadata = oauthMetadataRoutes[url.pathname];
 				if (getMetadata) {
 					const metadata = await getMetadata();

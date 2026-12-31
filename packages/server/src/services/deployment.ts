@@ -214,12 +214,18 @@ export const createDeploymentPreview = async (
 	const previewDeployment = await findPreviewDeploymentById(
 		deployment.previewDeploymentId,
 	);
-	const { buildServerId } = previewDeployment.application;
-	const serverId = buildServerId || previewDeployment.application.serverId;
+	const buildServerId = previewDeployment.application?.buildServerId;
+	const serverId =
+		previewDeployment.application?.buildServerId ||
+		previewDeployment.application?.serverId ||
+		previewDeployment.compose?.serverId ||
+		null;
 	await removeLastTenDeployments(
 		deployment.previewDeploymentId,
 		"previewDeployment",
-		previewDeployment.application.serverId,
+		previewDeployment.application?.serverId ||
+			previewDeployment.compose?.serverId ||
+			null,
 	);
 	try {
 		const appName = `${previewDeployment.appName}`;
@@ -1175,7 +1181,7 @@ const deploymentOwnerQuery = {
 			},
 			with: { server: { columns: { organizationId: true } } },
 		},
-		previewDeployment: { columns: { applicationId: true } },
+		previewDeployment: { columns: { applicationId: true, composeId: true } },
 		backup: {
 			columns: {
 				postgresId: true,

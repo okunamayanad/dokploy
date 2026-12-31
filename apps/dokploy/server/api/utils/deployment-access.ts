@@ -14,6 +14,7 @@ const getOwningServiceId = (deployment: DeploymentOwner) => {
 		deployment.applicationId ??
 		deployment.composeId ??
 		deployment.previewDeployment?.applicationId ??
+		deployment.previewDeployment?.composeId ??
 		(schedule && getScheduleServiceId(schedule)) ??
 		backup?.postgresId ??
 		backup?.mysqlId ??

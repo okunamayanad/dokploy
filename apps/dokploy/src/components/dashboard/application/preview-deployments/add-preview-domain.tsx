@@ -3,7 +3,7 @@ import { Dices } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useForm } from "react-hook-form";
 import { toast } from "sonner";
-import type z from "zod";
+import { z } from "zod";
 import { domain } from "@/server/db/validations/domain";
 import { AlertBlock } from "~/components/shared/alert-block";
 import { Button } from "~/components/ui/button";
@@ -41,8 +41,12 @@ import {
 	TooltipTrigger,
 } from "~/components/ui/tooltip";
 import { api } from "~/utils/api";
+import { PreviewServiceSelect } from "./preview-service-select";
 
-type Domain = z.infer<typeof domain>;
+const previewDomain = domain.safeExtend({
+	serviceName: z.string().trim().min(1).optional(),
+});
+type Domain = z.infer<typeof previewDomain>;
 
 interface Props {
 	previewDeploymentId: string;
@@ -62,7 +66,7 @@ export const AddPreviewDomain = ({
 			domainId,
 		},
 		{
-			enabled: !!domainId,
+			enabled: isOpen && !!domainId,
 		},
 	);
 
@@ -71,10 +75,14 @@ export const AddPreviewDomain = ({
 			previewDeploymentId,
 		},
 		{
-			enabled: !!previewDeploymentId,
+			enabled: isOpen && !!previewDeploymentId,
 		},
 	);
 
+	const { data: services } = api.compose.loadServices.useQuery(
+		{ composeId: previewDeployment?.composeId || "", type: "cache" },
+		{ enabled: isOpen && !!previewDeployment?.composeId, retry: false },
+	);
 	const { mutateAsync, isError, error, isPending } = domainId
 		? api.domain.update.useMutation()
 		: api.domain.create.useMutation();
@@ -86,7 +94,7 @@ export const AddPreviewDomain = ({
 		api.domain.restriction.useQuery(undefined, { enabled: isOpen });
 
 	const form = useForm<Domain>({
-		resolver: zodResolver(domain),
+		resolver: zodResolver(previewDomain),
 	});
 
 	const host = form.watch("host");
@@ -96,6 +104,7 @@ export const AddPreviewDomain = ({
 		if (data) {
 			form.reset({
 				...data,
+				serviceName: data.serviceName ?? undefined,
 				/* Convert null to undefined */
 				path: data?.path || undefined,
 				port: data?.port || undefined,
@@ -130,16 +139,32 @@ export const AddPreviewDomain = ({
 	};
 
 	const onSubmit = async (data: Domain) => {
+		if (previewDeployment?.composeId && !data.serviceName?.trim()) {
+			form.setError("serviceName", {
+				message: "A Compose service is required",
+			});
+			return;
+		}
 		await mutateAsync({
 			domainId,
 			previewDeploymentId,
 			...data,
 		})
 			.then(async () => {
-				toast.success(dictionary.success);
-				await utils.previewDeployment.all.invalidate({
-					applicationId: previewDeployment?.applicationId,
-				});
+				toast.success(
+					previewDeployment?.composeId
+						? `${dictionary.success}. Rebuild the preview to apply routing changes.`
+						: dictionary.success,
+				);
+				if (previewDeployment?.composeId) {
+					await utils.previewDeployment.all.invalidate({
+						composeId: previewDeployment.composeId,
+					});
+				} else if (previewDeployment?.applicationId) {
+					await utils.previewDeployment.all.invalidate({
+						applicationId: previewDeployment.applicationId,
+					});
+				}
 
 				if (domainId) {
 					refetch();
@@ -168,6 +193,23 @@ export const AddPreviewDomain = ({
 						onSubmit={form.handleSubmit(onSubmit)}
 						className="grid w-full gap-8 "
 					>
+						{previewDeployment?.composeId && (
+							<FormField
+								control={form.control}
+								name="serviceName"
+								render={({ field }) => (
+									<FormItem>
+										<FormLabel>Service</FormLabel>
+										<PreviewServiceSelect
+											services={services}
+											value={field.value}
+											onChange={field.onChange}
+										/>
+										<FormMessage />
+									</FormItem>
+								)}
+							/>
+						)}
 						<div className="flex flex-col gap-4">
 							<div className="flex flex-col gap-2">
 								<FormField
@@ -200,7 +242,9 @@ export const AddPreviewDomain = ({
 																			appName: previewDeployment?.appName || "",
 																			serverId:
 																				previewDeployment?.application
-																					?.serverId || "",
+																					?.serverId ||
+																				previewDeployment?.compose?.serverId ||
+																				"",
 																		})
 																			.then((domain) => {
 																				field.onChange(domain);

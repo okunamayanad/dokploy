@@ -132,7 +132,10 @@ const service = {
 const domainOwner = {
 	application: service,
 	compose: service,
-	previewDeployment: { columns: {}, with: { application: service } },
+	previewDeployment: {
+		columns: {},
+		with: { application: service, compose: service },
+	},
 } as const;
 
 type Service = {
@@ -143,8 +146,12 @@ type Service = {
 const ownerService = (row?: {
 	application: Service;
 	compose: Service;
-	previewDeployment: { application: Service } | null;
-}) => row?.application ?? row?.compose ?? row?.previewDeployment?.application;
+	previewDeployment: { application: Service; compose: Service } | null;
+}) =>
+	row?.application ??
+	row?.compose ??
+	row?.previewDeployment?.application ??
+	row?.previewDeployment?.compose;
 
 const ownerServerId = (row?: Parameters<typeof ownerService>[0]) =>
 	ownerService(row)?.serverId ?? null;

@@ -20,6 +20,7 @@ import { AssignComposeNetworks } from "~/components/dashboard/networks/assign-co
 import { TransferService } from "~/components/dashboard/shared/transfer-service";
 import { ComposeResourceLimits } from "~/components/proprietary/resource-limits/compose-resource-limits";
 import { api } from "~/utils/api";
+import { ShowPreviewDeployments } from "../application/preview-deployments/show-preview-deployments";
 import { ServiceMonitoring } from "./service-monitoring";
 import { ServicePanel } from "./service-panel";
 import type { CanvasService } from "./services";
@@ -172,6 +173,16 @@ export const ComposePanel = ({ service }: { service: CanvasService }) => {
 					label: "Backups",
 					hidden: !permissions?.backup.read,
 					content: <ShowBackups id={composeId} backupType="compose" />,
+				},
+				{
+					id: "preview-deployments",
+					label: "Preview deployments",
+					settings: true,
+					hidden:
+						!permissions?.deployment.read ||
+						data?.sourceType !== "github" ||
+						data.composeType !== "docker-compose",
+					content: <ShowPreviewDeployments composeId={composeId} />,
 				},
 				{
 					id: "schedules",

@@ -11,6 +11,7 @@ import {
 	generateTraefikMeDomain,
 	getServerIpCandidates,
 	getWebServerSettings,
+	isPrimaryPreviewDomain,
 	manageDomain,
 	removeDomain,
 	removeDomainById,
@@ -43,33 +44,41 @@ export const domainRouter = createTRPCRouter({
 		.input(apiCreateDomain)
 		.mutation(async ({ input, ctx }) => {
 			try {
-				if (
-					!input.applicationId &&
-					!input.composeId &&
-					!input.previewDeploymentId
-				) {
-					throw new TRPCError({
-						code: "BAD_REQUEST",
-						message: "A target service is required",
-					});
-				}
-				if (input.composeId) {
-					await checkServicePermissionAndAccess(ctx, input.composeId, {
-						domain: ["create"],
-					});
-				}
-				if (input.applicationId) {
-					await checkServicePermissionAndAccess(ctx, input.applicationId, {
-						domain: ["create"],
-					});
-				}
 				if (input.previewDeploymentId) {
 					const preview = await findPreviewDeploymentById(
 						input.previewDeploymentId,
 					);
-					await checkServicePermissionAndAccess(ctx, preview.applicationId, {
-						domain: ["create"],
-					});
+					await checkServicePermissionAndAccess(
+						ctx,
+						(preview.applicationId || preview.composeId)!,
+						{ domain: ["create"] },
+					);
+					if (preview.composeId && !input.serviceName?.trim()) {
+						throw new TRPCError({
+							code: "BAD_REQUEST",
+							message: "A Compose service is required",
+						});
+					}
+					input.domainType = "preview";
+					input.applicationId = undefined;
+					input.composeId = undefined;
+				} else {
+					if (!input.applicationId && !input.composeId) {
+						throw new TRPCError({
+							code: "BAD_REQUEST",
+							message: "A target service is required",
+						});
+					}
+					if (input.composeId) {
+						await checkServicePermissionAndAccess(ctx, input.composeId, {
+							domain: ["create"],
+						});
+					}
+					if (input.applicationId) {
+						await checkServicePermissionAndAccess(ctx, input.applicationId, {
+							domain: ["create"],
+						});
+					}
 				}
 				assertDomainAllowed(await getDomainRestriction(ctx), input);
 				const domain = await createDomain(input);
@@ -156,9 +165,27 @@ export const domainRouter = createTRPCRouter({
 				const preview = await findPreviewDeploymentById(
 					currentDomain.previewDeploymentId,
 				);
-				await checkServicePermissionAndAccess(ctx, preview.applicationId, {
-					domain: ["create"],
-				});
+				await checkServicePermissionAndAccess(
+					ctx,
+					(preview.applicationId || preview.composeId)!,
+					{
+						domain: ["create"],
+					},
+				);
+				if (
+					preview.composeId &&
+					!(
+						input.serviceName === undefined
+							? currentDomain.serviceName
+							: input.serviceName
+					)?.trim()
+				) {
+					throw new TRPCError({
+						code: "BAD_REQUEST",
+						message: "A Compose preview domain requires a service name",
+					});
+				}
+				input.domainType = "preview";
 			}
 
 			const restriction = await getDomainRestriction(ctx);
@@ -197,11 +224,13 @@ export const domainRouter = createTRPCRouter({
 				const previewDeployment = await findPreviewDeploymentById(
 					domain.previewDeploymentId,
 				);
-				const application = await findApplicationById(
-					previewDeployment.applicationId,
-				);
-				application.appName = previewDeployment.appName;
-				await manageDomain(application, domain);
+				if (previewDeployment.applicationId) {
+					const application = await findApplicationById(
+						previewDeployment.applicationId,
+					);
+					application.appName = previewDeployment.appName;
+					await manageDomain(application, domain);
+				}
 			}
 			return {
 				...result,
@@ -221,9 +250,13 @@ export const domainRouter = createTRPCRouter({
 				const preview = await findPreviewDeploymentById(
 					currentDomain.previewDeploymentId,
 				);
-				await checkServicePermissionAndAccess(ctx, preview.applicationId, {
-					domain: ["create"],
-				});
+				await checkServicePermissionAndAccess(
+					ctx,
+					(preview.applicationId || preview.composeId)!,
+					{
+						domain: ["create"],
+					},
+				);
 			}
 
 			if (!currentDomain.enabled) {
@@ -252,16 +285,24 @@ export const domainRouter = createTRPCRouter({
 				const previewDeployment = await findPreviewDeploymentById(
 					domain.previewDeploymentId,
 				);
-				const application = await findApplicationById(
-					previewDeployment.applicationId,
-				);
-				application.appName = previewDeployment.appName;
-				await manageDomain(application, domain);
+				if (previewDeployment.applicationId) {
+					const application = await findApplicationById(
+						previewDeployment.applicationId,
+					);
+					application.appName = previewDeployment.appName;
+					await manageDomain(application, domain);
+				}
 			}
 
 			return {
 				...result,
-				requiresRedeploy: domain.domainType === "compose",
+				requiresRedeploy:
+					domain.domainType === "compose" ||
+					!!(
+						domain.previewDeploymentId &&
+						(await findPreviewDeploymentById(domain.previewDeploymentId))
+							.composeId
+					),
 			};
 		}),
 	one: protectedProcedure.input(apiFindDomain).query(async ({ input, ctx }) => {
@@ -275,9 +316,13 @@ export const domainRouter = createTRPCRouter({
 			const preview = await findPreviewDeploymentById(
 				domain.previewDeploymentId,
 			);
-			await checkServicePermissionAndAccess(ctx, preview.applicationId, {
-				domain: ["read"],
-			});
+			await checkServicePermissionAndAccess(
+				ctx,
+				(preview.applicationId || preview.composeId)!,
+				{
+					domain: ["read"],
+				},
+			);
 		}
 		return domain;
 	}),
@@ -294,11 +339,21 @@ export const domainRouter = createTRPCRouter({
 				const preview = await findPreviewDeploymentById(
 					domain.previewDeploymentId,
 				);
-				await checkServicePermissionAndAccess(ctx, preview.applicationId, {
-					domain: ["delete"],
-				});
+				await checkServicePermissionAndAccess(
+					ctx,
+					(preview.applicationId || preview.composeId)!,
+					{
+						domain: ["delete"],
+					},
+				);
 			}
 
+			if (await isPrimaryPreviewDomain(domain.domainId)) {
+				throw new TRPCError({
+					code: "BAD_REQUEST",
+					message: "The primary preview domain cannot be deleted",
+				});
+			}
 			const result = await removeDomainById(input.domainId);
 			await audit(ctx, {
 				action: "delete",

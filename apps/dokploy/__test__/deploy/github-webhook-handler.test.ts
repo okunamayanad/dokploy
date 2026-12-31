@@ -15,6 +15,9 @@ const mocks = vi.hoisted(() => ({
 	applicationsFindMany: vi.fn(),
 	composeFindMany: vi.fn(),
 	queueAdd: vi.fn(),
+	removeWaiting: vi.fn(),
+	findPreviewDeploymentByComposeId: vi.fn(),
+	findPreviewDeploymentById: vi.fn(),
 	verify: vi.fn(),
 	shouldDeploy: vi.fn(),
 	createPreviewDeployment: vi.fn(),
@@ -78,10 +81,8 @@ vi.mock("@dokploy/server", () => ({
 	createPreviewDeployment: mocks.createPreviewDeployment,
 	createSecurityBlockedComment: vi.fn(),
 	findGithubById: vi.fn(),
-	findPreviewDeploymentById: vi.fn(async () => ({
-		applicationId: "application-id",
-		application: { serverId: null },
-	})),
+	findPreviewDeploymentById: mocks.findPreviewDeploymentById,
+	findPreviewDeploymentByComposeId: mocks.findPreviewDeploymentByComposeId,
 	findPreviewDeploymentByApplicationId:
 		mocks.findPreviewDeploymentByApplicationId,
 	findPreviewDeploymentsByPullRequestIdForGithub:
@@ -101,6 +102,7 @@ vi.mock("@octokit/webhooks", () => ({
 vi.mock("@/server/queues/queueSetup", () => ({
 	myQueue: {
 		add: mocks.queueAdd,
+		removeWaiting: mocks.removeWaiting,
 	},
 }));
 
@@ -174,6 +176,12 @@ const createTagRequest = (tagName: string) => {
 describe("GitHub app webhook auto-deploy", () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
+		mocks.composeFindMany.mockResolvedValue([]);
+		mocks.findPreviewDeploymentById.mockResolvedValue({
+			applicationId: "application-id",
+			application: { serverId: null },
+		});
+		mocks.findPreviewDeploymentByComposeId.mockResolvedValue(undefined);
 		mocks.githubFindFirst.mockResolvedValue({
 			githubId: "github-provider-id",
 			githubInstallationId: 12345,
@@ -553,6 +561,12 @@ describe("GitHub app webhook preview deployments", () => {
 
 	beforeEach(() => {
 		vi.clearAllMocks();
+		mocks.composeFindMany.mockResolvedValue([]);
+		mocks.findPreviewDeploymentById.mockResolvedValue({
+			applicationId: "application-id",
+			application: { serverId: null },
+		});
+		mocks.findPreviewDeploymentByComposeId.mockResolvedValue(undefined);
 		mocks.githubFindFirst.mockResolvedValue({
 			githubId: "github-provider-id",
 			githubInstallationId: 12345,
@@ -566,6 +580,105 @@ describe("GitHub app webhook preview deployments", () => {
 		mocks.findPreviewDeploymentByApplicationId.mockResolvedValue(undefined);
 	});
 
+	describe("personal Compose previews", () => {
+		const compose = {
+			composeId: "compose-1",
+			name: "compose",
+			previewLabels: [],
+			previewRequireCollaboratorPermissions: false,
+		};
+		beforeEach(() => {
+			mocks.applicationsFindMany.mockResolvedValue([]);
+			mocks.composeFindMany.mockResolvedValue([compose]);
+			mocks.findPreviewDeploymentById.mockResolvedValue({
+				composeId: compose.composeId,
+				compose: { serverId: "remote" },
+			});
+		});
+		const deliver = async (action: string) => {
+			const res = createResponse();
+			await callHandler(createPullRequestRequest(action), res);
+			expect(res.status).toHaveBeenCalledWith(200);
+		};
+		it("creates a Compose job scoped to the correct remote server", async () => {
+			await deliver("opened");
+			expect(mocks.createPreviewDeployment).toHaveBeenCalledWith(
+				expect.objectContaining({
+					composeId: compose.composeId,
+					pullRequestNumber: 42,
+					branch: "feature",
+				}),
+			);
+			expect(mocks.queueAdd).toHaveBeenCalledWith(
+				"deployments",
+				expect.objectContaining({
+					applicationType: "compose-preview",
+					composeId: compose.composeId,
+					serverId: "remote",
+					previewDeploymentId: "new-preview-id",
+				}),
+				expect.anything(),
+			);
+		});
+		it("reuses a preview at the limit and deduplicates late labels", async () => {
+			mocks.findPreviewDeploymentByComposeId.mockResolvedValue({
+				previewDeploymentId: "existing",
+			});
+			await deliver("labeled");
+			await deliver("synchronize");
+			expect(mocks.createPreviewDeployment).not.toHaveBeenCalled();
+			expect(mocks.queueAdd).toHaveBeenCalledTimes(1);
+			expect(mocks.queueAdd).toHaveBeenCalledWith(
+				"deployments",
+				expect.objectContaining({ previewDeploymentId: "existing" }),
+				expect.anything(),
+			);
+		});
+		it("applies label and collaborator requirements", async () => {
+			mocks.composeFindMany.mockResolvedValue([
+				{ ...compose, previewLabels: ["preview"] },
+			]);
+			await deliver("opened");
+			expect(checkUserRepositoryPermissions).not.toHaveBeenCalled();
+			mocks.composeFindMany.mockResolvedValue([
+				{ ...compose, previewRequireCollaboratorPermissions: true },
+			]);
+			vi.mocked(checkUserRepositoryPermissions).mockResolvedValueOnce({
+				permission: "read",
+				hasWriteAccess: false,
+			});
+			await deliver("opened");
+			expect(createSecurityBlockedComment).toHaveBeenCalledOnce();
+			expect(mocks.createPreviewDeployment).not.toHaveBeenCalled();
+			expect(mocks.queueAdd).not.toHaveBeenCalled();
+		});
+		it("acknowledges an exhausted limit without queueing", async () => {
+			mocks.createPreviewDeployment.mockRejectedValueOnce(
+				new TRPCError({ code: "PRECONDITION_FAILED" }),
+			);
+			await deliver("opened");
+			expect(mocks.queueAdd).not.toHaveBeenCalled();
+		});
+		it("removes a preview when the PR closed while creating", async () => {
+			mocks.isPullRequestOpen.mockResolvedValueOnce(false);
+			await deliver("opened");
+			expect(mocks.removePreviewDeployment).toHaveBeenCalledWith(
+				"new-preview-id",
+			);
+			expect(mocks.queueAdd).not.toHaveBeenCalled();
+		});
+		it("cancels only this preview's waiting jobs on close", async () => {
+			mocks.findPreviewDeploymentsByPullRequestIdForGithub.mockResolvedValue([
+				{ previewDeploymentId: "closing", composeId: compose.composeId },
+			]);
+			await deliver("closed");
+			const match = mocks.removeWaiting.mock.calls[0]![0];
+			expect(match({ previewDeploymentId: "closing" })).toBe(true);
+			expect(match({ previewDeploymentId: "unrelated" })).toBe(false);
+			expect(match({ composeId: compose.composeId })).toBe(false);
+			expect(mocks.removePreviewDeployment).toHaveBeenCalledWith("closing");
+		});
+	});
 	it("reports failed close cleanup and still attempts the remaining previews", async () => {
 		mocks.findPreviewDeploymentsByPullRequestIdForGithub.mockResolvedValue(
 			createPreviewDeployments(2),
@@ -885,6 +998,12 @@ describe("GitHub app webhook preview deployments (issue #4902)", () => {
 
 	beforeEach(() => {
 		vi.clearAllMocks();
+		mocks.composeFindMany.mockResolvedValue([]);
+		mocks.findPreviewDeploymentById.mockResolvedValue({
+			applicationId: "application-id",
+			application: { serverId: null },
+		});
+		mocks.findPreviewDeploymentByComposeId.mockResolvedValue(undefined);
 		mocks.githubFindFirst.mockResolvedValue({
 			githubId: "github-provider-id",
 			githubInstallationId: 12345,

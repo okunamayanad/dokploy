@@ -50,13 +50,22 @@ const findDeployTarget = async (job: DeploymentJob) => {
 		},
 	} as const;
 
-	if (job.applicationType === "compose") {
+	if (
+		job.applicationType === "compose" ||
+		job.applicationType === "compose-preview"
+	) {
 		const target = await db.query.compose.findFirst({
 			where: eq(compose.composeId, job.composeId),
 			columns: { appName: true },
 			with: withOrganization,
 		});
 		return target && { ...target, id: job.composeId };
+	}
+	if (
+		job.applicationType !== "application" &&
+		job.applicationType !== "application-preview"
+	) {
+		return null;
 	}
 	const target = await db.query.applications.findFirst({
 		where: eq(applications.applicationId, job.applicationId),
@@ -83,7 +92,10 @@ export const auditWebhookDeploy = async (
 			userRole: "webhook",
 			action: "deploy",
 			resourceType:
-				job.applicationType === "compose" ? "compose" : "application",
+				job.applicationType === "compose" ||
+				job.applicationType === "compose-preview"
+					? "compose"
+					: "application",
 			resourceId: target.id,
 			resourceName: target.appName,
 			metadata: {

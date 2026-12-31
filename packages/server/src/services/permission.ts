@@ -691,6 +691,30 @@ export const previewViolation = (
 	return null;
 };
 
+export const composePreviewViolation = (
+	restriction: DomainRestriction | null,
+	settings: {
+		previewWildcard: string | null;
+		previewHttps: boolean;
+		previewPath: string | null;
+		previewDomains: { https: boolean; path: string }[];
+	},
+) => {
+	if (!restriction) return null;
+	for (const route of [
+		{ https: settings.previewHttps, path: settings.previewPath },
+		...settings.previewDomains,
+	]) {
+		const violation = previewViolation(restriction, {
+			active: true,
+			wildcard: settings.previewWildcard,
+			...route,
+		});
+		if (violation) return violation;
+	}
+	return null;
+};
+
 export const isDomainAllowed = (
 	restriction: DomainRestriction | null,
 	domain: DomainInput,

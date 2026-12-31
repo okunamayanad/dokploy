@@ -230,19 +230,21 @@ export const cloneGithubRepository = async ({
 	const token = await getGithubToken(octokit);
 	const cloneBase = new URL(normalizeGithubUrl(githubProvider.githubUrl));
 	const repoclone = `${cloneBase.host}/${owner}/${repository}.git`;
-	command += `rm -rf ${outputPath};`;
-	command += `mkdir -p ${outputPath};`;
+	command += `rm -rf ${quote([outputPath])};`;
+	command += `mkdir -p ${quote([outputPath])};`;
 	const cloneUrl = `${cloneBase.protocol}//${repoclone}`;
 
 	command += `echo ${quote([`Cloning Repo ${repoclone} to ${outputPath}: ✅`])};`;
 	const authConfig = getGitTokenAuthConfig(cloneUrl, token);
 	if (pullRequestNumber) {
+		if (!/^\d+$/.test(pullRequestNumber))
+			throw new Error("Invalid pull request number");
 		// A fork's branch doesn't exist in this repository, but GitHub exposes every pull request here as refs/pull/<n>/head.
 		const git = `git ${authConfig} -C ${quote([outputPath])}`;
 		command += `${git} init -q;`;
 		command += `${git} remote add origin ${quote([cloneUrl])};`;
 		command += `${git} fetch --depth 1 --progress origin ${quote([`refs/pull/${pullRequestNumber}/head`])};`;
-		command += `${git} checkout -q FETCH_HEAD;`;
+		command += `${git} checkout --detach FETCH_HEAD;`;
 		if (enableSubmodules) {
 			command += `${git} submodule update --init --recursive --depth 1;`;
 		}

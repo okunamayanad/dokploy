@@ -44,6 +44,17 @@ describe("getPartition / getGroup", () => {
 
 	it("groups applications and compose by their id", () => {
 		expect(getGroup(appJob("a"))).toBe("application:a");
+		expect(
+			getGroup({
+				applicationType: "compose-preview",
+				composeId: "c",
+				previewDeploymentId: "pr",
+				server: false,
+				type: "deploy",
+				titleLog: "PR",
+				descriptionLog: "",
+			}),
+		).toBe("compose:c");
 		expect(getGroup(composeJob("c"))).toBe("compose:c");
 	});
 });

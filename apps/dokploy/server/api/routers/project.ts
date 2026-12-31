@@ -43,6 +43,7 @@ import {
 	checkPermission,
 	checkProjectAccess,
 	checkServicePermissionAndAccess,
+	composePreviewViolation,
 	findMemberByUserId,
 	getDomainRestriction,
 	hasPermission,
@@ -1055,6 +1056,8 @@ export const projectRouter = createTRPCRouter({
 									appName.lastIndexOf("-"),
 								);
 
+								if (composePreviewViolation(restriction, compose))
+									compose.isPreviewDeploymentsActive = false;
 								const newCompose = await createCompose({
 									...compose,
 									...composeLimitsOverrideReset,

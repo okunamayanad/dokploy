@@ -5,6 +5,7 @@ import {
 	createSecurityBlockedComment,
 	findGithubById,
 	findPreviewDeploymentByApplicationId,
+	findPreviewDeploymentByComposeId,
 	findPreviewDeploymentsByPullRequestIdForGithub,
 	IS_CLOUD,
 	isPullRequestOpen,
@@ -18,7 +19,10 @@ import { and, eq } from "drizzle-orm";
 import { applications, compose, github } from "@/server/db/schema";
 import type { DeploymentJob } from "@/server/queues/queue-types";
 import { myQueue } from "@/server/queues/queueSetup";
-import { queuePreviewDeployment } from "@/server/services/preview-deployment";
+import {
+	cancelWaitingPreviewJobs,
+	queuePreviewDeployment,
+} from "@/server/services/preview-deployment";
 import { auditWebhookDeploy } from "@/server/services/webhook-audit";
 import { deploy } from "@/server/utils/deploy";
 import { partitionPreviewApps } from "@/utils/preview-deployment";
@@ -406,9 +410,13 @@ export default async function handler(
 			for (const previewDeployment of previewDeploymentResult) {
 				try {
 					await withPreviewLock(
-						`${previewDeployment.applicationId}:${prId}`,
-						() =>
-							removePreviewDeployment(previewDeployment.previewDeploymentId),
+						`${previewDeployment.applicationId || previewDeployment.composeId}:${prId}`,
+						() => {
+							cancelWaitingPreviewJobs(previewDeployment.previewDeploymentId);
+							return removePreviewDeployment(
+								previewDeployment.previewDeploymentId,
+							);
+						},
 					);
 				} catch (error) {
 					cleanupFailed = true;
@@ -475,10 +483,21 @@ export default async function handler(
 					eq(applications.githubId, githubResult.githubId),
 				),
 			});
+			const composeApps = await db.query.compose.findMany({
+				where: and(
+					eq(compose.sourceType, "github"),
+					eq(compose.composeType, "docker-compose"),
+					eq(compose.repository, repository),
+					eq(compose.branch, branch),
+					eq(compose.isPreviewDeploymentsActive, true),
+					eq(compose.owner, owner),
+					eq(compose.githubId, githubResult.githubId),
+				),
+			});
 
 			const { authorizedApps, blockedAppNames, authorPermission } =
 				await partitionPreviewApps({
-					apps,
+					apps: [...apps, ...composeApps],
 					pullRequestLabels: githubBody?.pull_request?.labels,
 					owner,
 					repository,
@@ -501,7 +520,7 @@ export default async function handler(
 				await createSecurityBlockedComment({
 					owner,
 					repository,
-					prNumber: Number.parseInt(prNumber),
+					prNumber: Number.parseInt(prNumber, 10),
 					prAuthor,
 					permission: authorPermission,
 					githubId: githubResult.githubId,
@@ -513,9 +532,16 @@ export default async function handler(
 				// GitHub sends one delivery per label on top of `opened`, all within
 				// the same second; serializing per (app, PR) keeps the find-then-create
 				// below from creating one preview per delivery.
-				await withPreviewLock(`${app.applicationId}:${prId}`, async () => {
+				const serviceId =
+					"composeId" in app ? app.composeId : app.applicationId;
+				await withPreviewLock(`${serviceId}:${prId}`, async () => {
 					const previewDeploymentResult =
-						await findPreviewDeploymentByApplicationId(app.applicationId, prId);
+						"composeId" in app
+							? await findPreviewDeploymentByComposeId(app.composeId, prId)
+							: await findPreviewDeploymentByApplicationId(
+									app.applicationId,
+									prId,
+								);
 
 					// Only a new head rebuilds; a late `opened` lost the race to a `labeled`.
 					if (
@@ -531,7 +557,9 @@ export default async function handler(
 
 					if (!previewDeploymentResult && shouldCreateDeployment) {
 						const previewDeployment = await createPreviewDeployment({
-							applicationId: app.applicationId as string,
+							...("composeId" in app
+								? { composeId: app.composeId }
+								: { applicationId: app.applicationId }),
 							branch: prBranch,
 							pullRequestId: prId,
 							pullRequestNumber: prNumber,

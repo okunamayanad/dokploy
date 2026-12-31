@@ -2,12 +2,15 @@ import {
 	findApplicationById,
 	findPreviewDeploymentById,
 	findPreviewDeploymentsByApplicationId,
+	findPreviewDeploymentsByComposeId,
 	getDomainHost,
 	removePreviewDeployment,
 	upsertPreviewDeployment,
 } from "@dokploy/server";
+import { findComposeById } from "@dokploy/server/services/compose";
 import {
 	checkServicePermissionAndAccess,
+	composePreviewViolation,
 	getDomainRestriction,
 	previewViolation,
 } from "@dokploy/server/services/permission";
@@ -18,7 +21,10 @@ import {
 	apiCreatePreviewDeployment,
 	apiFindAllByApplication,
 } from "@/server/db/schema";
-import { queuePreviewDeployment } from "@/server/services/preview-deployment";
+import {
+	cancelWaitingPreviewJobs,
+	queuePreviewDeployment,
+} from "@/server/services/preview-deployment";
 import { createTRPCRouter, protectedProcedure } from "../trpc";
 
 export const previewDeploymentRouter = createTRPCRouter({
@@ -57,12 +63,21 @@ export const previewDeploymentRouter = createTRPCRouter({
 		}),
 
 	all: protectedProcedure
-		.input(apiFindAllByApplication)
+		.input(
+			z.union([
+				apiFindAllByApplication,
+				z.object({ composeId: z.string().min(1) }),
+			]),
+		)
 		.query(async ({ input, ctx }) => {
-			await checkServicePermissionAndAccess(ctx, input.applicationId, {
+			const serviceId =
+				"composeId" in input ? input.composeId : input.applicationId;
+			await checkServicePermissionAndAccess(ctx, serviceId, {
 				deployment: ["read"],
 			});
-			return await findPreviewDeploymentsByApplicationId(input.applicationId);
+			return "composeId" in input
+				? findPreviewDeploymentsByComposeId(input.composeId)
+				: findPreviewDeploymentsByApplicationId(input.applicationId);
 		}),
 
 	one: protectedProcedure
@@ -73,8 +88,10 @@ export const previewDeploymentRouter = createTRPCRouter({
 			);
 			await checkServicePermissionAndAccess(
 				ctx,
-				previewDeployment.applicationId,
-				{ deployment: ["read"] },
+				previewDeployment.applicationId || previewDeployment.composeId!,
+				{
+					deployment: ["read"],
+				},
 			);
 			return previewDeployment;
 		}),
@@ -87,9 +104,12 @@ export const previewDeploymentRouter = createTRPCRouter({
 			);
 			await checkServicePermissionAndAccess(
 				ctx,
-				previewDeployment.applicationId,
-				{ deployment: ["cancel"] },
+				previewDeployment.applicationId || previewDeployment.composeId!,
+				{
+					deployment: ["cancel"],
+				},
 			);
+			cancelWaitingPreviewJobs(input.previewDeploymentId);
 			await removePreviewDeployment(input.previewDeploymentId);
 			await audit(ctx, {
 				action: "delete",
@@ -107,9 +127,21 @@ export const previewDeploymentRouter = createTRPCRouter({
 			);
 			await checkServicePermissionAndAccess(
 				ctx,
-				previewDeployment.applicationId,
-				{ deployment: ["create"] },
+				previewDeployment.applicationId || previewDeployment.composeId!,
+				{
+					deployment: ["create"],
+				},
 			);
+			if (previewDeployment.composeId) {
+				const restriction = await getDomainRestriction(ctx);
+				if (restriction) {
+					const message = composePreviewViolation(
+						restriction,
+						await findComposeById(previewDeployment.composeId),
+					);
+					if (message) throw new TRPCError({ code: "FORBIDDEN", message });
+				}
+			}
 			await queuePreviewDeployment(input.previewDeploymentId, {
 				type: "deploy",
 				titleLog: "Preview Deployment",
@@ -136,9 +168,19 @@ export const previewDeploymentRouter = createTRPCRouter({
 			);
 			await checkServicePermissionAndAccess(
 				ctx,
-				previewDeployment.applicationId,
+				previewDeployment.applicationId || previewDeployment.composeId!,
 				{ deployment: ["create"] },
 			);
+			if (previewDeployment.composeId) {
+				const restriction = await getDomainRestriction(ctx);
+				if (restriction) {
+					const message = composePreviewViolation(
+						restriction,
+						await findComposeById(previewDeployment.composeId),
+					);
+					if (message) throw new TRPCError({ code: "FORBIDDEN", message });
+				}
+			}
 			await queuePreviewDeployment(input.previewDeploymentId, {
 				type: "redeploy",
 				titleLog: input.title || "Rebuild Preview Deployment",

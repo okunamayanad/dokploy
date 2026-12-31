@@ -1,7 +1,7 @@
+import { parse } from "shell-quote";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-// cloneGithubRepository builds a shell command; the only thing under test here
-// is which host ends up in the clone URL, so the app auth is stubbed out.
+// Test generated clone commands without requesting real GitHub App tokens.
 const mockFindGithubById = vi.hoisted(() => vi.fn());
 
 vi.mock("@dokploy/server/services/github", () => ({
@@ -93,4 +93,74 @@ describe("cloneGithubRepository host", () => {
 
 		expect(command).toContain("https://github.com/acme/web.git");
 	});
+	it("fetches the PR head ref for forks instead of a same-named base branch", async () => {
+		mockFindGithubById.mockResolvedValue(provider("https://github.com"));
+		const command = await cloneGithubRepository({
+			appName: "preview-web",
+			owner: "acme",
+			repository: "web",
+			branch: "feature",
+			githubId: "gh-1",
+			enableSubmodules: true,
+			serverId: null,
+			type: "compose",
+			pullRequestNumber: "42",
+		});
+		expect(command).toContain("refs/pull/42/head");
+		expect(command).toContain("checkout --detach FETCH_HEAD");
+		expect(command).toContain("submodule update --init --recursive");
+		expect(command).not.toContain("--branch feature");
+	});
+
+	it.each(["https://github.com", "https://github.acme.com:8443"])(
+		"authenticates PR checkout for LFS using transient config on %s",
+		async (githubUrl) => {
+			mockFindGithubById.mockResolvedValue(provider(githubUrl));
+			const command = await cloneGithubRepository({
+				appName: "preview-web",
+				owner: "acme",
+				repository: "web",
+				branch: "feature",
+				githubId: "gh-1",
+				enableSubmodules: true,
+				serverId: null,
+				type: "compose",
+				outputPathOverride: "/tmp/compose preview/code",
+				pullRequestNumber: "42",
+			});
+			const commands: string[][] = [[]];
+			for (const arg of parse(command)) {
+				if (typeof arg === "string") commands.at(-1)!.push(arg);
+				else if ("op" in arg && arg.op === ";") commands.push([]);
+			}
+			const gitCommands = commands.filter((args) => args[0] === "git");
+			const origin = new URL(githubUrl).origin;
+			expect(gitCommands.map((args) => args[7])).toEqual([
+				"init",
+				"remote",
+				"fetch",
+				"checkout",
+				"submodule",
+			]);
+			for (const args of gitCommands) {
+				expect(args.slice(1, 7)).toEqual([
+					"-c",
+					`credential.${origin}.helper=`,
+					"-c",
+					expect.stringContaining(`credential.${origin}.helper=!f()`),
+					"-C",
+					"/tmp/compose preview/code",
+				]);
+				expect(args[4]).toContain("gh-token");
+			}
+			expect(gitCommands[3]!.slice(7)).toEqual([
+				"checkout",
+				"--detach",
+				"FETCH_HEAD",
+			]);
+			expect(command.split("gh-token")).toHaveLength(6);
+			expect(gitCommands.some((args) => args.includes("config"))).toBe(false);
+			expect(command).not.toContain("extraHeader");
+		},
+	);
 });

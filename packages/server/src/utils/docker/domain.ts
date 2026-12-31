@@ -8,7 +8,11 @@ import type { Domain } from "@dokploy/server/services/domain";
 import { eq, inArray } from "drizzle-orm";
 import { quote } from "shell-quote";
 import { parse, stringify } from "yaml";
-import { execAsyncRemote, writeFileRemote } from "../process/execAsync";
+import {
+	execAsync,
+	execAsyncRemote,
+	writeFileRemote,
+} from "../process/execAsync";
 import { cloneAzureDevopsRepository } from "../providers/azure-devops";
 import { cloneBitbucketRepository } from "../providers/bitbucket";
 import { cloneGitRepository } from "../providers/git";
@@ -18,6 +22,11 @@ import { cloneGitlabRepository } from "../providers/gitlab";
 import { getCreateComposeFileCommand } from "../providers/raw";
 import { randomizeDeployableSpecificationFile } from "./collision";
 import { randomizeSpecificationFile } from "./compose";
+import { prepareComposePreview } from "./compose/preview";
+import {
+	getPreviewComposePaths,
+	getPreviewPathValidationCommand,
+} from "./compose/preview-paths";
 import { buildDokployLabels } from "./dokploy-labels";
 import type {
 	ComposeSpecification,
@@ -125,8 +134,26 @@ export const writeDomainsToCompose = async (
 	domains: Domain[],
 ) => {
 	try {
-		const composeConverted = await addDomainToCompose(compose, domains);
 		const path = getComposePath(compose);
+		const preflight = async (files: string[]) => {
+			if (!compose.previewDeploymentId) return "";
+			const { COMPOSE_PATH } = paths(!!compose.serverId);
+			const command = getPreviewPathValidationCommand(
+				join(COMPOSE_PATH, compose.appName, "code"),
+				files,
+			);
+			if (compose.serverId) await execAsyncRemote(compose.serverId, command);
+			else await execAsync(command);
+			return command;
+		};
+		// Validate before reading the checkout and again before writing the resolved YAML.
+		await preflight([path]);
+		const warnings: string[] = [];
+		const composeConverted = await addDomainToCompose(
+			compose,
+			domains,
+			(warning) => warnings.push(warning),
+		);
 
 		if (!composeConverted) {
 			return `
@@ -135,16 +162,19 @@ exit 1;
 			`;
 		}
 
+		const validate = compose.previewDeploymentId
+			? await preflight(getPreviewComposePaths(composeConverted, path))
+			: "";
 		const composeString = stringify(composeConverted, { lineWidth: 1000 });
-		// Written here rather than inlined in the deploy script: the script runs as a
-		// single `sh -c` argument, which Linux caps at 128 KiB, and resolved merge keys
-		// can push a compose file far past that (#5941).
+		// Keep the generated compose out of the deployment shell command. A
+		// resolved YAML merge can exceed Linux's 128 KiB argument limit (#5941).
 		if (compose.serverId) {
 			await writeFileRemote(compose.serverId, path, composeString);
 		} else {
 			writeFileSync(path, composeString);
 		}
-		return "";
+
+		return `${warnings.map((warning) => `echo ${quote([warning])};`).join("\n")}${validate}`;
 	} catch (error) {
 		const message =
 			error instanceof Error ? error.message : String(error ?? "");
@@ -215,6 +245,8 @@ const removeDomainLabels = (
 };
 
 type ComposeWithMetadata = Compose & {
+	previewDeploymentId?: string;
+	previewPrimaryDomainId?: string | null;
 	environment?: {
 		environmentId: string;
 		name: string;
@@ -282,6 +314,7 @@ const mergeDokployLabels = (
 export const addDomainToCompose = async (
 	compose: ComposeWithMetadata,
 	domains: Domain[],
+	warn: (message: string) => void = console.warn,
 ) => {
 	const { appName } = compose;
 
@@ -303,6 +336,9 @@ export const addDomainToCompose = async (
 	}
 
 	result = (await applyComposeFilePatch(compose)) ?? result;
+	if (compose.previewDeploymentId) {
+		result = prepareComposePreview(result, appName);
+	}
 
 	if (compose.isolatedDeployment) {
 		const randomized = randomizeDeployableSpecificationFile(
@@ -316,7 +352,15 @@ export const addDomainToCompose = async (
 		result = randomized;
 	}
 
-	for (const domain of domains) {
+	const routedDomains = compose.previewDeploymentId
+		? filterPreviewDomains(
+				domains,
+				result,
+				compose.previewPrimaryDomainId,
+				warn,
+			)
+		: domains;
+	for (const domain of routedDomains) {
 		for (const service of Object.values(result.services ?? {})) {
 			if (compose.composeType === "docker-compose") {
 				service.labels = removeDomainLabels(
@@ -334,7 +378,7 @@ export const addDomainToCompose = async (
 		}
 	}
 
-	for (const domain of domains) {
+	for (const domain of routedDomains) {
 		const { serviceName, https } = domain;
 		if (!domain.enabled) {
 			// Disabling only drops routing; the service may still talk to others over dokploy-network.
@@ -714,3 +758,21 @@ export const addDokployNetworkToRoot = (
 
 	return networks;
 };
+
+export const filterPreviewDomains = (
+	domains: Domain[],
+	specification: ComposeSpecification,
+	primaryDomainId: string | null | undefined,
+	warn: (message: string) => void,
+) =>
+	domains.filter((domain) => {
+		if (
+			domain.domainId === primaryDomainId ||
+			(domain.serviceName && specification.services?.[domain.serviceName])
+		)
+			return true;
+		warn(
+			`Warning: skipping preview domain "${domain.host}": service "${domain.serviceName || ""}" does not exist in compose`,
+		);
+		return false;
+	});

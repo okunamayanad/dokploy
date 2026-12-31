@@ -20,7 +20,11 @@ import {
 	uploadFileToContainer,
 	writeContainerFile,
 } from "@dokploy/server";
-import { checkPermission } from "@dokploy/server/services/permission";
+import { db } from "@dokploy/server/db";
+import {
+	checkPermission,
+	checkServicePermissionAndAccess,
+} from "@dokploy/server/services/permission";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { audit } from "@/server/api/utils/audit";
@@ -250,6 +254,25 @@ export const dockerRouter = createTRPCRouter({
 				const server = await findServerById(input.serverId);
 				if (server.organizationId !== ctx.session?.activeOrganizationId) {
 					throw new TRPCError({ code: "UNAUTHORIZED" });
+				}
+			}
+			// The preview project name differs from its parent service name.
+			if (input.appName.startsWith("preview-")) {
+				const preview = await db.query.previewDeployments.findFirst({
+					where: (row, { eq }) => eq(row.appName, input.appName),
+					columns: { composeId: true, isDeleting: true },
+					with: { compose: { columns: { serverId: true } } },
+				});
+				if (preview?.composeId) {
+					await checkServicePermissionAndAccess(ctx, preview.composeId, {
+						deployment: ["read"],
+					});
+					if (
+						preview.isDeleting ||
+						!preview.compose ||
+						preview.compose.serverId !== (input.serverId ?? null)
+					)
+						throw new TRPCError({ code: "NOT_FOUND" });
 				}
 			}
 			return await getContainersByAppNameMatch(
