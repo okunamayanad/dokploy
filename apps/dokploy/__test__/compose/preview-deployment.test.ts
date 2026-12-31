@@ -12,8 +12,6 @@ const mocks = vi.hoisted(() => ({
 	clone: vi.fn(),
 	build: vi.fn(),
 	patch: vi.fn(),
-	commentExists: vi.fn(),
-	createComment: vi.fn(),
 	updateComment: vi.fn(),
 }));
 
@@ -30,10 +28,7 @@ vi.mock("@dokploy/server/services/deployment", () => ({
 	updateDeploymentStatus: mocks.updateDeploymentStatus,
 }));
 vi.mock("@dokploy/server/services/github", () => ({
-	issueCommentExists: mocks.commentExists,
-	createPreviewDeploymentComment: mocks.createComment,
-	updateIssueComment: mocks.updateComment,
-	getIssueComment: (_name: string, state: string) => state,
+	commentPreviewStatus: mocks.updateComment,
 }));
 vi.mock("@dokploy/server/services/patch", () => ({
 	generateApplyPatchesCommand: mocks.patch,
@@ -93,7 +88,6 @@ describe("Compose preview lifecycle", () => {
 		mocks.build.mockResolvedValue("build;");
 		mocks.run.mockResolvedValue({ stdout: "" });
 		mocks.runRemote.mockResolvedValue({ stdout: "" });
-		mocks.commentExists.mockResolvedValue(true);
 	});
 
 	it("deploys the PR using only preview settings and leaves production untouched", async () => {
@@ -120,6 +114,10 @@ describe("Compose preview lifecycle", () => {
 				pullRequestNumber: "42",
 			}),
 		);
+		expect(mocks.updateComment.mock.calls.map((call) => call[2])).toEqual([
+			"running",
+			"success",
+		]);
 		expect(mocks.patch).toHaveBeenCalledWith(
 			expect.objectContaining({ appName: "preview-web" }),
 		);
@@ -177,6 +175,28 @@ describe("Compose preview lifecycle", () => {
 		);
 	});
 
+	it("redacts a failed checkout command before reporting it", async () => {
+		mocks.run.mockRejectedValueOnce(
+			new Error(
+				"git -c credential.https://example.test.helper=SECRET checkout",
+			),
+		);
+		await expect(
+			deployPreviewCompose({
+				composeId: "compose",
+				previewDeploymentId: "preview",
+			}),
+		).rejects.toThrow(/^GitHub preview checkout failed/);
+		expect(mocks.updateDeploymentStatus).toHaveBeenCalledWith(
+			"deployment",
+			"error",
+		);
+		expect(mocks.updateComment).toHaveBeenCalledWith(
+			expect.anything(),
+			expect.anything(),
+			"error",
+		);
+	});
 	it("marks deployment and preview failed when Docker fails", async () => {
 		mocks.run.mockRejectedValueOnce(new Error("Docker failed"));
 		await expect(

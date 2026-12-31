@@ -2,10 +2,12 @@ import {
 	createDomain,
 	findApplicationById,
 	findDomainById,
+	findDomainCertificateConflicts,
 	findDomainsByApplicationId,
 	findDomainsByComposeId,
 	findPreviewDeploymentById,
 	findServerById,
+	findServerInOrganization,
 	generateTraefikMeDomain,
 	getServerIpCandidates,
 	getWebServerSettings,
@@ -16,7 +18,11 @@ import {
 	updateDomainById,
 	validateDomain,
 } from "@dokploy/server";
-import { checkServicePermissionAndAccess } from "@dokploy/server/services/permission";
+import {
+	assertDomainAllowed,
+	checkServicePermissionAndAccess,
+	getDomainRestriction,
+} from "@dokploy/server/services/permission";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import {
@@ -47,23 +53,34 @@ export const domainRouter = createTRPCRouter({
 						(preview.applicationId || preview.composeId)!,
 						{ domain: ["create"] },
 					);
-					if (preview.composeId && !input.serviceName?.trim())
+					if (preview.composeId && !input.serviceName?.trim()) {
 						throw new TRPCError({
 							code: "BAD_REQUEST",
 							message: "A Compose service is required",
 						});
+					}
 					input.domainType = "preview";
 					input.applicationId = undefined;
 					input.composeId = undefined;
-				} else if (input.domainType === "compose" && input.composeId) {
-					await checkServicePermissionAndAccess(ctx, input.composeId, {
-						domain: ["create"],
-					});
-				} else if (input.domainType === "application" && input.applicationId) {
-					await checkServicePermissionAndAccess(ctx, input.applicationId, {
-						domain: ["create"],
-					});
+				} else {
+					if (!input.applicationId && !input.composeId) {
+						throw new TRPCError({
+							code: "BAD_REQUEST",
+							message: "A target service is required",
+						});
+					}
+					if (input.composeId) {
+						await checkServicePermissionAndAccess(ctx, input.composeId, {
+							domain: ["create"],
+						});
+					}
+					if (input.applicationId) {
+						await checkServicePermissionAndAccess(ctx, input.applicationId, {
+							domain: ["create"],
+						});
+					}
 				}
+				assertDomainAllowed(await getDomainRestriction(ctx), input);
 				const domain = await createDomain(input);
 				await audit(ctx, {
 					action: "create",
@@ -71,8 +88,14 @@ export const domainRouter = createTRPCRouter({
 					resourceId: domain.domainId,
 					resourceName: domain.host,
 				});
-				return domain;
+				return {
+					...domain,
+					certificateConflicts: await findDomainCertificateConflicts(domain),
+				};
 			} catch (error) {
+				if (error instanceof TRPCError && error.code === "FORBIDDEN") {
+					throw error;
+				}
 				throw new TRPCError({
 					code: "BAD_REQUEST",
 					message:
@@ -102,17 +125,27 @@ export const domainRouter = createTRPCRouter({
 	generateDomain: withPermission("domain", "create")
 		.input(z.object({ appName: z.string(), serverId: z.string().optional() }))
 		.mutation(async ({ input, ctx }) => {
+			if (input.serverId) {
+				await findServerInOrganization(
+					input.serverId,
+					ctx.session.activeOrganizationId,
+				);
+			}
 			return generateTraefikMeDomain(
 				input.appName,
 				ctx.user.ownerId,
 				input.serverId,
 			);
 		}),
+	restriction: protectedProcedure.query(({ ctx }) => getDomainRestriction(ctx)),
 	canGenerateTraefikMeDomains: withPermission("domain", "read")
 		.input(z.object({ serverId: z.string() }))
-		.query(async ({ input }) => {
+		.query(async ({ input, ctx }) => {
 			if (input.serverId) {
-				const server = await findServerById(input.serverId);
+				const server = await findServerInOrganization(
+					input.serverId,
+					ctx.session.activeOrganizationId,
+				);
 				return server.ipAddress;
 			}
 			const settings = await getWebServerSettings();
@@ -139,6 +172,41 @@ export const domainRouter = createTRPCRouter({
 						domain: ["create"],
 					},
 				);
+				if (
+					preview.composeId &&
+					!(
+						input.serviceName === undefined
+							? currentDomain.serviceName
+							: input.serviceName
+					)?.trim()
+				) {
+					throw new TRPCError({
+						code: "BAD_REQUEST",
+						message: "A Compose preview domain requires a service name",
+					});
+				}
+				input.domainType = "preview";
+			}
+
+			const restriction = await getDomainRestriction(ctx);
+			if (restriction) {
+				const next = {
+					host: input.host ?? currentDomain.host,
+					https: input.https ?? currentDomain.https,
+				};
+				const enabling = input.enabled === true && !currentDomain.enabled;
+				if (next.host !== currentDomain.host || enabling) {
+					assertDomainAllowed(restriction, next);
+				} else if (
+					restriction.requireHttps &&
+					currentDomain.https &&
+					!next.https
+				) {
+					throw new TRPCError({
+						code: "FORBIDDEN",
+						message: "Your role requires HTTPS on domains",
+					});
+				}
 			}
 
 			const result = await updateDomainById(input.domainId, input);
@@ -164,7 +232,10 @@ export const domainRouter = createTRPCRouter({
 					await manageDomain(application, domain);
 				}
 			}
-			return result;
+			return {
+				...result,
+				certificateConflicts: await findDomainCertificateConflicts(domain),
+			};
 		}),
 	toggleEnable: protectedProcedure
 		.input(apiFindDomain)
@@ -186,6 +257,10 @@ export const domainRouter = createTRPCRouter({
 						domain: ["create"],
 					},
 				);
+			}
+
+			if (!currentDomain.enabled) {
+				assertDomainAllowed(await getDomainRestriction(ctx), currentDomain);
 			}
 
 			const result = await updateDomainById(input.domainId, {
@@ -255,11 +330,6 @@ export const domainRouter = createTRPCRouter({
 		.input(apiFindDomain)
 		.mutation(async ({ input, ctx }) => {
 			const domain = await findDomainById(input.domainId);
-			if (await isPrimaryPreviewDomain(domain.domainId))
-				throw new TRPCError({
-					code: "BAD_REQUEST",
-					message: "The primary preview domain cannot be deleted",
-				});
 			const serviceId = domain.applicationId || domain.composeId;
 			if (serviceId) {
 				await checkServicePermissionAndAccess(ctx, serviceId, {
@@ -278,6 +348,12 @@ export const domainRouter = createTRPCRouter({
 				);
 			}
 
+			if (await isPrimaryPreviewDomain(domain.domainId)) {
+				throw new TRPCError({
+					code: "BAD_REQUEST",
+					message: "The primary preview domain cannot be deleted",
+				});
+			}
 			const result = await removeDomainById(input.domainId);
 			await audit(ctx, {
 				action: "delete",

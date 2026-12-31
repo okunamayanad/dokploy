@@ -136,3 +136,43 @@ describe("personal releases", () => {
 		expect((await fetchPersonalUpdate("v1.0.1.0")).updateAvailable).toBe(false);
 	});
 });
+
+it("passes the fork repository and manifest digest to Dockerode and streams progress", async () => {
+	const { docker } = await import("@dokploy/server/constants");
+	const { pullDokployImage } = await import(
+		"@dokploy/server/services/settings"
+	);
+	const digest = `sha256:${"b".repeat(64)}`;
+	const pull = vi.spyOn(docker, "pull").mockResolvedValue({} as never);
+	const follow = vi.spyOn(docker.modem, "followProgress").mockImplementation(((
+		_stream: unknown,
+		done: Function,
+		report: Function,
+	) => {
+		report({
+			id: "test",
+			status: "Downloading",
+			progressDetail: { current: 4, total: 10 },
+		});
+		report({ id: "test", status: "Pull complete" });
+		done(null, []);
+	}) as never);
+	const onProgress = vi.fn();
+	try {
+		await pullDokployImage(`${PERSONAL_IMAGE}:v1.0.1.0@${digest}`, onProgress);
+		expect(pull).toHaveBeenCalledWith(`${PERSONAL_IMAGE}@${digest}`);
+		expect(onProgress).toHaveBeenCalledWith(
+			expect.objectContaining({ downloadedBytes: 4, totalBytes: 10 }),
+		);
+		expect(onProgress).toHaveBeenLastCalledWith(
+			expect.objectContaining({ layersDone: 1 }),
+		);
+		await expect(
+			pullDokployImage("dokploy/dokploy:latest", onProgress),
+		).rejects.toThrow(/pinned personal/);
+		expect(pull).toHaveBeenCalledOnce();
+	} finally {
+		pull.mockRestore();
+		follow.mockRestore();
+	}
+});

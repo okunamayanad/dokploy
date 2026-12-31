@@ -128,37 +128,39 @@ describe("cloneGithubRepository host", () => {
 				outputPathOverride: "/tmp/compose preview/code",
 				pullRequestNumber: "42",
 			});
-			const commands = command
-				.split(";")
-				.filter(Boolean)
-				.map((part) => parse(part));
+			const commands: string[][] = [[]];
+			for (const arg of parse(command)) {
+				if (typeof arg === "string") commands.at(-1)!.push(arg);
+				else if ("op" in arg && arg.op === ";") commands.push([]);
+			}
 			const gitCommands = commands.filter((args) => args[0] === "git");
-			const credentials = Buffer.from("oauth2:gh-token").toString("base64");
-			const header = `http.${githubUrl}/.extraHeader=Authorization: Basic ${credentials}`;
-
-			// Checkout runs LFS smudge as a child process; auth must be on this
-			// invocation too, not just on the preceding clone and fetch.
-			expect(gitCommands.map((args) => args.includes(header))).toEqual([
-				true,
-				true,
-				true,
-				true,
+			const origin = new URL(githubUrl).origin;
+			expect(gitCommands.map((args) => args[7])).toEqual([
+				"init",
+				"remote",
+				"fetch",
+				"checkout",
+				"submodule",
 			]);
-			expect(gitCommands[2]).toEqual([
-				"git",
-				"-C",
-				"/tmp/compose preview/code",
-				"-c",
-				header,
+			for (const args of gitCommands) {
+				expect(args.slice(1, 7)).toEqual([
+					"-c",
+					`credential.${origin}.helper=`,
+					"-c",
+					expect.stringContaining(`credential.${origin}.helper=!f()`),
+					"-C",
+					"/tmp/compose preview/code",
+				]);
+				expect(args[4]).toContain("gh-token");
+			}
+			expect(gitCommands[3]!.slice(7)).toEqual([
 				"checkout",
 				"--detach",
 				"FETCH_HEAD",
 			]);
+			expect(command.split("gh-token")).toHaveLength(6);
 			expect(gitCommands.some((args) => args.includes("config"))).toBe(false);
-			expect(command).not.toContain("gh-token");
-			for (const args of commands.filter((args) => args[0] !== "git")) {
-				expect(JSON.stringify(args)).not.toContain(credentials);
-			}
+			expect(command).not.toContain("extraHeader");
 		},
 	);
 });

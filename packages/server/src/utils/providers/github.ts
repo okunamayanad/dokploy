@@ -188,7 +188,7 @@ interface CloneGithubRepository {
 	enableSubmodules: boolean;
 	serverId: string | null;
 	outputPathOverride?: string;
-	pullRequestNumber?: string;
+	pullRequestNumber?: string | null;
 }
 export const cloneGithubRepository = async ({
 	type = "application",
@@ -205,6 +205,7 @@ export const cloneGithubRepository = async ({
 		enableSubmodules,
 		serverId,
 		outputPathOverride,
+		pullRequestNumber,
 	} = entity;
 	const { APPLICATIONS_PATH, COMPOSE_PATH } = paths(!!serverId);
 
@@ -229,24 +230,27 @@ export const cloneGithubRepository = async ({
 	const token = await getGithubToken(octokit);
 	const cloneBase = new URL(normalizeGithubUrl(githubProvider.githubUrl));
 	const repoclone = `${cloneBase.host}/${owner}/${repository}.git`;
-	command += `rm -rf ${outputPath};`;
-	command += `mkdir -p ${outputPath};`;
+	command += `rm -rf ${quote([outputPath])};`;
+	command += `mkdir -p ${quote([outputPath])};`;
 	const cloneUrl = `${cloneBase.protocol}//${repoclone}`;
 
 	command += `echo ${quote([`Cloning Repo ${repoclone} to ${outputPath}: ✅`])};`;
-	if (entity.pullRequestNumber) {
-		if (!/^\d+$/.test(entity.pullRequestNumber))
+	const authConfig = getGitTokenAuthConfig(cloneUrl, token);
+	if (pullRequestNumber) {
+		if (!/^\d+$/.test(pullRequestNumber))
 			throw new Error("Invalid pull request number");
-		const auth = getGitTokenAuthConfig(cloneUrl, token);
-		command += `git ${auth} clone --no-checkout --depth 1 ${quote([cloneUrl, outputPath])};`;
-		command += `git -C ${quote([outputPath])} ${auth} fetch --depth 1 origin ${quote([`refs/pull/${entity.pullRequestNumber}/head`])};`;
-		// Checkout can download LFS objects through the smudge filter.
-		command += `git -C ${quote([outputPath])} ${auth} checkout --detach FETCH_HEAD;`;
-		if (enableSubmodules)
-			command += `git -C ${quote([outputPath])} ${auth} submodule update --init --recursive --depth 1;`;
-	} else {
-		command += `git ${getGitTokenAuthConfig(cloneUrl, token)} clone --branch ${quote([String(branch ?? "")])} --depth 1 ${enableSubmodules ? "--recurse-submodules" : ""} ${quote([String(cloneUrl ?? "")])} ${quote([String(outputPath ?? "")])} --progress;`;
+		// A fork's branch doesn't exist in this repository, but GitHub exposes every pull request here as refs/pull/<n>/head.
+		const git = `git ${authConfig} -C ${quote([outputPath])}`;
+		command += `${git} init -q;`;
+		command += `${git} remote add origin ${quote([cloneUrl])};`;
+		command += `${git} fetch --depth 1 --progress origin ${quote([`refs/pull/${pullRequestNumber}/head`])};`;
+		command += `${git} checkout --detach FETCH_HEAD;`;
+		if (enableSubmodules) {
+			command += `${git} submodule update --init --recursive --depth 1;`;
+		}
+		return command;
 	}
+	command += `git ${authConfig} clone --branch ${quote([String(branch ?? "")])} --depth 1 ${enableSubmodules ? "--recurse-submodules" : ""} ${quote([String(cloneUrl ?? "")])} ${quote([String(outputPath ?? "")])} --progress;`;
 
 	return command;
 };

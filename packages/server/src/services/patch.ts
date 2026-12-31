@@ -7,7 +7,7 @@ import { and, eq } from "drizzle-orm";
 import { quote } from "shell-quote";
 import type { z } from "zod";
 import { getPreviewPathValidationCommand } from "../utils/docker/compose/preview-paths";
-import { encodeBase64 } from "../utils/docker/utils";
+import { encodeBase64, getSymlinkEscapeGuard } from "../utils/docker/utils";
 import { findApplicationById } from "./application";
 import { findComposeById } from "./compose";
 
@@ -181,12 +181,14 @@ export const generateApplyPatchesCommand = async ({
 
 		if (p.type === "delete") {
 			command += `
+			${getSymlinkEscapeGuard(codePath, filePath)}
 			rm -f ${quotedPath};
 			`;
 		} else {
 			command += `
 file=${quotedPath}
 dir="$(dirname "$file")"
+${getSymlinkEscapeGuard(codePath, filePath)}
 mkdir -p "$dir"
 echo "${encodeBase64(p.content)}" | base64 -d > "$file"
 `;

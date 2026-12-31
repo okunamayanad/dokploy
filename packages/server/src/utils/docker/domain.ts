@@ -1,4 +1,4 @@
-import fs, { existsSync, readFileSync } from "node:fs";
+import fs, { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { paths } from "@dokploy/server/constants";
 import { db } from "@dokploy/server/db";
@@ -8,7 +8,12 @@ import type { Domain } from "@dokploy/server/services/domain";
 import { eq, inArray } from "drizzle-orm";
 import { quote } from "shell-quote";
 import { parse, stringify } from "yaml";
-import { execAsyncRemote } from "../process/execAsync";
+import {
+	execAsync,
+	execAsyncRemote,
+	writeFileRemote,
+} from "../process/execAsync";
+import { cloneAzureDevopsRepository } from "../providers/azure-devops";
 import { cloneBitbucketRepository } from "../providers/bitbucket";
 import { cloneGitRepository } from "../providers/git";
 import { cloneGiteaRepository } from "../providers/gitea";
@@ -28,7 +33,6 @@ import type {
 	DefinitionsService,
 	PropertiesNetworks,
 } from "./types";
-import { encodeBase64 } from "./utils";
 
 export const cloneCompose = async (compose: Compose) => {
 	let command = "set -e;";
@@ -46,6 +50,8 @@ export const cloneCompose = async (compose: Compose) => {
 		command += await cloneGitRepository(entity);
 	} else if (compose.sourceType === "gitea") {
 		command += await cloneGiteaRepository(entity);
+	} else if (compose.sourceType === "azure-devops") {
+		command += await cloneAzureDevopsRepository(entity);
 	} else if (compose.sourceType === "raw") {
 		command += getCreateComposeFileCommand(compose);
 	}
@@ -63,7 +69,12 @@ export const getComposePath = (compose: Compose) => {
 		path = composePath;
 	}
 
-	return join(COMPOSE_PATH, appName, "code", path);
+	const codePath = join(COMPOSE_PATH, appName, "code");
+	const composePathResolved = join(codePath, path);
+	if (!composePathResolved.startsWith(`${codePath}/`)) {
+		throw new Error("Invalid compose path");
+	}
+	return composePathResolved;
 };
 
 export const loadDockerCompose = async (
@@ -92,7 +103,7 @@ export const loadDockerComposeRemote = async (
 		}
 		const { stdout, stderr } = await execAsyncRemote(
 			compose.serverId,
-			`cat ${path}`,
+			`cat ${quote([path])}`,
 		);
 
 		if (stderr) {
@@ -123,13 +134,26 @@ export const writeDomainsToCompose = async (
 	domains: Domain[],
 ) => {
 	try {
+		const path = getComposePath(compose);
+		const preflight = async (files: string[]) => {
+			if (!compose.previewDeploymentId) return "";
+			const { COMPOSE_PATH } = paths(!!compose.serverId);
+			const command = getPreviewPathValidationCommand(
+				join(COMPOSE_PATH, compose.appName, "code"),
+				files,
+			);
+			if (compose.serverId) await execAsyncRemote(compose.serverId, command);
+			else await execAsync(command);
+			return command;
+		};
+		// Validate before reading the checkout and again before writing the resolved YAML.
+		await preflight([path]);
 		const warnings: string[] = [];
 		const composeConverted = await addDomainToCompose(
 			compose,
 			domains,
 			(warning) => warnings.push(warning),
 		);
-		const path = getComposePath(compose);
 
 		if (!composeConverted) {
 			return `
@@ -138,16 +162,19 @@ exit 1;
 			`;
 		}
 
-		const composeString = stringify(composeConverted, { lineWidth: 1000 });
-		const encodedContent = encodeBase64(composeString);
-		const { COMPOSE_PATH } = paths(!!compose.serverId);
 		const validate = compose.previewDeploymentId
-			? getPreviewPathValidationCommand(
-					join(COMPOSE_PATH, compose.appName, "code"),
-					getPreviewComposePaths(composeConverted, path),
-				)
+			? await preflight(getPreviewComposePaths(composeConverted, path))
 			: "";
-		return `${warnings.map((warning) => `echo ${quote([warning])};`).join("\n")}${validate}echo "${encodedContent}" | base64 -d > "${path}";`;
+		const composeString = stringify(composeConverted, { lineWidth: 1000 });
+		// Keep the generated compose out of the deployment shell command. A
+		// resolved YAML merge can exceed Linux's 128 KiB argument limit (#5941).
+		if (compose.serverId) {
+			await writeFileRemote(compose.serverId, path, composeString);
+		} else {
+			writeFileSync(path, composeString);
+		}
+
+		return `${warnings.map((warning) => `echo ${quote([warning])};`).join("\n")}${validate}`;
 	} catch (error) {
 		const message =
 			error instanceof Error ? error.message : String(error ?? "");
@@ -309,8 +336,9 @@ export const addDomainToCompose = async (
 	}
 
 	result = (await applyComposeFilePatch(compose)) ?? result;
-	if (compose.previewDeploymentId)
+	if (compose.previewDeploymentId) {
 		result = prepareComposePreview(result, appName);
+	}
 
 	if (compose.isolatedDeployment) {
 		const randomized = randomizeDeployableSpecificationFile(
@@ -324,7 +352,15 @@ export const addDomainToCompose = async (
 		result = randomized;
 	}
 
-	for (const domain of domains) {
+	const routedDomains = compose.previewDeploymentId
+		? filterPreviewDomains(
+				domains,
+				result,
+				compose.previewPrimaryDomainId,
+				warn,
+			)
+		: domains;
+	for (const domain of routedDomains) {
 		for (const service of Object.values(result.services ?? {})) {
 			if (compose.composeType === "docker-compose") {
 				service.labels = removeDomainLabels(
@@ -342,14 +378,6 @@ export const addDomainToCompose = async (
 		}
 	}
 
-	const routedDomains = compose.previewDeploymentId
-		? filterPreviewDomains(
-				domains,
-				result,
-				compose.previewPrimaryDomainId,
-				warn,
-			)
-		: domains;
 	for (const domain of routedDomains) {
 		const { serviceName, https } = domain;
 		if (!domain.enabled) {
@@ -466,6 +494,38 @@ export const applyServiceNetworks = async (
 	for (const config of serviceNetworks) {
 		const service = result.services?.[config.serviceName];
 		if (!service) continue;
+
+		if (
+			config.attachDokployNetwork &&
+			!config.detachDokployNetwork &&
+			!compose.isolatedDeployment
+		) {
+			if (service.network_mode) {
+				throw new Error(
+					`Cannot attach service "${config.serviceName}" to dokploy-network while network_mode is configured`,
+				);
+			}
+			const existing = result.networks?.["dokploy-network"];
+			const legacyExternalName =
+				typeof existing?.external === "object"
+					? existing.external.name
+					: undefined;
+			if (
+				Object.hasOwn(result.networks ?? {}, "dokploy-network") &&
+				(!existing?.external ||
+					(existing.name && existing.name !== "dokploy-network") ||
+					(legacyExternalName && legacyExternalName !== "dokploy-network"))
+			) {
+				throw new Error(
+					`Cannot attach service "${config.serviceName}" to dokploy-network because the Compose file defines that name for a different network`,
+				);
+			}
+			service.networks = addDokployNetworkToService(
+				service.networks,
+				"dokploy-network",
+				Object.keys(service.networks ?? {}).length === 0,
+			);
+		}
 
 		for (const networkId of config.networkIds) {
 			const match = networks.find((n) => n.networkId === networkId);
@@ -623,6 +683,7 @@ export const createDomainLabels = (
 export const addDokployNetworkToService = (
 	networkService: DefinitionsService["networks"],
 	networkName = "dokploy-network",
+	includeDefault = true,
 ) => {
 	let networks = networkService;
 	const network = networkName;
@@ -635,14 +696,14 @@ export const addDokployNetworkToService = (
 		if (!networks.includes(network)) {
 			networks.push(network);
 		}
-		if (!networks.includes(defaultNetwork)) {
+		if (includeDefault && !networks.includes(defaultNetwork)) {
 			networks.push(defaultNetwork);
 		}
 	} else if (networks && typeof networks === "object") {
 		if (!(network in networks)) {
 			networks[network] = {};
 		}
-		if (!(defaultNetwork in networks)) {
+		if (includeDefault && !(defaultNetwork in networks)) {
 			networks[defaultNetwork] = {};
 		}
 	}

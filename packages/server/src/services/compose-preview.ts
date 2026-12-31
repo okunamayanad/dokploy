@@ -8,12 +8,7 @@ import { execAsync, execAsyncRemote } from "../utils/process/execAsync";
 import { cloneGithubRepository } from "../utils/providers/github";
 import { type Compose, findComposeById } from "./compose";
 import { createDeploymentPreview, updateDeploymentStatus } from "./deployment";
-import {
-	createPreviewDeploymentComment,
-	getIssueComment,
-	issueCommentExists,
-	updateIssueComment,
-} from "./github";
+import { commentPreviewStatus } from "./github";
 import { generateApplyPatchesCommand } from "./patch";
 import {
 	ensurePreviewTemplateDomains,
@@ -85,37 +80,8 @@ export const deployPreviewCompose = async ({
 		compose.serverId
 			? execAsyncRemote(compose.serverId, command)
 			: execAsync(command);
-	const previewDomain = `${preview.domain?.https ? "https" : "http"}://${preview.domain?.host}${preview.domain?.path || "/"}`;
-	const issueParams = {
-		owner: compose.owner || "",
-		repository: compose.repository || "",
-		githubId: compose.githubId || "",
-		issue_number: preview.pullRequestNumber,
-		comment_id: Number.parseInt(preview.pullRequestCommentId, 10),
-	};
-	const comment = async (state: "running" | "success" | "error") => {
-		try {
-			if (!(await issueCommentExists(issueParams))) {
-				const replacement = await createPreviewDeploymentComment({
-					...issueParams,
-					previewDomain,
-					appName: compose.name,
-					previewDeploymentId,
-				});
-				if (replacement)
-					issueParams.comment_id = Number.parseInt(
-						replacement.pullRequestCommentId,
-						10,
-					);
-			}
-			await updateIssueComment({
-				...issueParams,
-				body: `### Dokploy Preview Deployment\n\n${getIssueComment(compose.name, state, previewDomain)}`,
-			});
-		} catch (error) {
-			console.error("Could not update preview deployment comment", error);
-		}
-	};
+	const comment = (state: "running" | "success" | "error") =>
+		commentPreviewStatus(compose, preview, state);
 	await updatePreviewDeployment(previewDeploymentId, {
 		previewStatus: "running",
 	});
@@ -129,6 +95,8 @@ export const deployPreviewCompose = async ({
 	try {
 		await comment("running");
 		if (!rebuild) {
+			if (!preview.pullRequestNumber)
+				throw new Error("Missing Compose pull request number");
 			await runLogged(
 				await cloneGithubRepository({
 					...compose,
@@ -155,6 +123,11 @@ export const deployPreviewCompose = async ({
 		});
 		await comment("success");
 	} catch (error) {
+		// A failed clone can include Git's transient helper in the command.
+		const message = error instanceof Error ? error.message : String(error);
+		const failure = message.includes("credential.")
+			? new Error("GitHub preview checkout failed. See the deployment log.")
+			: error;
 		let deleted = false;
 		try {
 			deleted = (await findPreviewDeploymentById(previewDeploymentId))
@@ -170,17 +143,17 @@ export const deployPreviewCompose = async ({
 		}
 		if (deleted) {
 			await removePreviewCompose(preview, compose);
-			throw error;
+			throw failure;
 		}
 		await updateDeploymentStatus(deployment.deploymentId, "error");
 		await updatePreviewDeployment(previewDeploymentId, {
 			previewStatus: "error",
 		});
 		await run(
-			`echo ${quote([encodeBase64(error instanceof Error ? error.message : String(error))])} | base64 -d >> ${quote([deployment.logPath])}`,
+			`echo ${quote([encodeBase64(failure instanceof Error ? failure.message : String(failure))])} | base64 -d >> ${quote([deployment.logPath])}`,
 		).catch(console.error);
 		await comment("error");
-		throw error;
+		throw failure;
 	}
 };
 

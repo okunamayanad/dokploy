@@ -18,7 +18,6 @@ Path('SHA256SUMS').write_text(''.join(f'{hashlib.sha256(Path(name).read_bytes())
 Path('release-notes.md').write_text(f'''Personal Dokploy release with Docker Compose pull request previews.
 
 - Upstream stable base: [{r['upstreamVersion']}](https://github.com/Dokploy/dokploy/releases/tag/{r['upstreamVersion']}).
-- Also includes upstream canary development through `{r['canaryCommit']}`; this is not an upstream stable-only build.
 - Fork source: `{r['commit']}`.
 - Image (amd64 + arm64): `{r['image']}`.
 - Four-part versioning; updates follow this fork's published releases.

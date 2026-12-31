@@ -19,7 +19,20 @@ import {
 import { drizzle } from "drizzle-orm/postgres-js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+vi.mock("node:fs", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:fs")>();
+	return { ...actual, writeFileSync: vi.fn() };
+});
+
+vi.mock("@dokploy/server/utils/process/execAsync", () => ({
+	execAsync: mocks.exec,
+	execAsyncRemote: mocks.remote,
+	writeFileRemote: mocks.write,
+}));
 const mocks = vi.hoisted(() => ({
+	exec: vi.fn(),
+	remote: vi.fn(),
+	write: vi.fn(),
 	findPreview: vi.fn(),
 	findCompose: vi.fn(),
 	createDomain: vi.fn(),
@@ -73,6 +86,26 @@ const domain = (
 beforeEach(() => vi.resetAllMocks());
 
 describe("preview domain templates", () => {
+	it("rejects unsafe rule paths and custom certificates without a resolver", () => {
+		for (const path of ["relative", "/`", "/a b", "/$HOST"]) {
+			expect(
+				previewDomainsSchema.safeParse([{ ...template, path }]).success,
+			).toBe(false);
+			expect(
+				apiUpdateCompose.safeParse({ composeId: "c", previewPath: path })
+					.success,
+			).toBe(false);
+		}
+		expect(
+			previewDomainsSchema.safeParse([
+				{ ...template, certificateType: "custom", customCertResolver: "  " },
+			]).success,
+		).toBe(false);
+		expect(
+			apiUpdateCompose.safeParse({ composeId: "c", previewServiceName: "   " })
+				.success,
+		).toBe(false);
+	});
 	it("resolves primary and plural domain relations together", () => {
 		expect(() =>
 			drizzle
@@ -161,6 +194,31 @@ describe("preview domain templates", () => {
 			await generatePreviewWildcardDomain("*.example.com", "preview-one", ""),
 		).toBe("preview-one.example.com");
 	});
+	it("keeps equivalent slugs distinct even with the longest IPv4 suffix", async () => {
+		const appName = `preview-${"x".repeat(31)}-abcdef`;
+		mocks.findPreview.mockResolvedValue({
+			previewDeploymentId: "pr",
+			composeId: "c",
+			appName,
+			domains: [],
+		});
+		mocks.findCompose.mockResolvedValue({
+			previewWildcard: "*.sslip.io",
+			server: { ipAddress: "203.100.100.101" },
+			previewDomains: ["my_api", "my-api"].map((serviceName) => ({
+				...template,
+				serviceName,
+			})),
+		});
+		mocks.createDomain.mockImplementation(async (input) => input);
+		const result = await ensurePreviewTemplateDomains("pr");
+		const hosts = result.domains.map((d) => d.host);
+		expect(new Set(hosts).size).toBe(2);
+		for (const host of hosts) {
+			expect(host.split(".")[0]!.length).toBeLessThanOrEqual(63);
+			expect(host.endsWith("-abcdef-203-100-100-101.sslip.io")).toBe(true);
+		}
+	});
 	it("only creates missing service domains and preserves edited and disabled domains", async () => {
 		const edited = {
 			...domain("edited", "api", false),
@@ -245,11 +303,26 @@ describe("missing preview services", () => {
 			filterPreviewDomains([primary], { services: {} }, "primary", warn),
 		).toEqual([primary]);
 	});
+	it("blocks a remote checkout escape before reading or writing YAML", async () => {
+		mocks.remote.mockRejectedValueOnce(new Error("outside its checkout"));
+		const command = await writeDomainsToCompose(
+			{
+				...compose,
+				sourceType: "github",
+				composePath: "compose.yml",
+				serverId: "remote",
+			},
+			[primary],
+		);
+		expect(command).toContain("outside its checkout");
+		expect(mocks.remote).toHaveBeenCalledTimes(1);
+		expect(mocks.write).not.toHaveBeenCalled();
+	});
 	it("logs skipped secondary domains in the deployment command", async () => {
 		const command = await writeDomainsToCompose(compose, [primary, missing]);
 		expect(command).toContain("Warning: skipping preview domain");
 		expect(command).not.toContain("Has occurred an error");
-		expect(command).toContain("base64 -d");
+		expect(command).not.toContain("base64 -d");
 	});
 	it("still fails for a missing primary or a missing non-preview service", async () => {
 		await expect(

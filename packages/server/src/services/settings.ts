@@ -7,32 +7,21 @@ import {
 import { and, eq } from "drizzle-orm";
 
 import semver from "semver";
+import { docker } from "../constants";
 import { db } from "../db";
 import { compose } from "../db/schema";
 import {
 	ensureTraefikImage,
 	initializeStandaloneTraefik,
 	initializeTraefikService,
-	restoreInterruptedTraefik,
 	TRAEFIK_VERSION,
 	type TraefikOptions,
 } from "../setup/traefik-setup";
 import {
 	fetchPersonalUpdate,
+	PERSONAL_IMAGE,
 	PERSONAL_VERSION,
-	personalImage,
 } from "../utils/personal-release";
-export interface IUpdateData {
-	latestVersion: string | null;
-	image?: string;
-	updateAvailable: boolean;
-}
-
-export const DEFAULT_UPDATE_DATA: IUpdateData = {
-	latestVersion: null,
-	updateAvailable: false,
-};
-
 /** Returns current Dokploy docker image tag or `latest` by default. */
 export const getDokployImageTag = () => {
 	return process.env.RELEASE_TAG || "latest";
@@ -51,6 +40,113 @@ export const getServiceImageDigest = async () => {
 	}
 
 	return currentDigest;
+};
+
+export interface ImagePullProgress {
+	status: string;
+	downloadedBytes: number;
+	totalBytes: number;
+	layersDone: number;
+	layersTotal: number;
+}
+
+interface PullEvent {
+	id?: string;
+	status?: string;
+	error?: string;
+	progressDetail?: { current?: number; total?: number };
+}
+
+export const pullDokployImage = async (
+	image: string,
+	onProgress: (progress: ImagePullProgress) => void,
+) => {
+	const layers = new Map<
+		string,
+		{ current: number; total: number; done: boolean }
+	>();
+	let status = "Starting download";
+
+	const report = () => {
+		let downloadedBytes = 0;
+		let totalBytes = 0;
+		let layersDone = 0;
+		for (const layer of layers.values()) {
+			downloadedBytes += layer.current;
+			totalBytes += layer.total;
+			if (layer.done) layersDone++;
+		}
+		onProgress({
+			status,
+			downloadedBytes,
+			totalBytes,
+			layersDone,
+			layersTotal: layers.size,
+		});
+	};
+
+	// Dockerode splits on @ first. The engine expects a bare repository and digest.
+	const digest = image.split("@")[1];
+	if (!image.startsWith(`${PERSONAL_IMAGE}:`) || !digest)
+		throw new Error("Expected a pinned personal image");
+	const stream = await docker.pull(`${PERSONAL_IMAGE}@${digest}`);
+	// docker.pull resolves before the download ends and reports errors in the stream.
+	await new Promise<void>((resolve, reject) => {
+		docker.modem.followProgress(
+			stream,
+			(error: Error | null, events: PullEvent[] = []) => {
+				const failed = events.find((event) => event.error);
+				if (error || failed) {
+					reject(error ?? new Error(failed?.error));
+				} else {
+					resolve();
+				}
+			},
+			(event: PullEvent) => {
+				if (event.error) return;
+				if (!event.id || !event.status) {
+					if (event.status) status = event.status;
+					report();
+					return;
+				}
+				const layer = layers.get(event.id) ?? {
+					current: 0,
+					total: 0,
+					done: false,
+				};
+				const { current, total } = event.progressDetail ?? {};
+				if (event.status === "Downloading" && total) {
+					layer.current = current ?? 0;
+					layer.total = total;
+					status = "Downloading";
+				} else if (event.status === "Download complete") {
+					layer.current = layer.total;
+				} else if (event.status === "Extracting") {
+					layer.current = layer.total;
+					status = "Extracting";
+				} else if (
+					event.status === "Pull complete" ||
+					event.status === "Already exists"
+				) {
+					layer.current = layer.total;
+					layer.done = true;
+				}
+				layers.set(event.id, layer);
+				report();
+			},
+		);
+	});
+};
+
+export interface IUpdateData {
+	latestVersion: string | null;
+	image?: string;
+	updateAvailable: boolean;
+}
+
+export const DEFAULT_UPDATE_DATA: IUpdateData = {
+	latestVersion: null,
+	updateAvailable: false,
 };
 
 export const getUpdateData = async (
@@ -204,16 +300,12 @@ fi`;
 export const reloadDockerResource = async (
 	resourceName: string,
 	serverId?: string,
-	version?: string,
 ) => {
 	const resourceType = await getDockerResourceType(resourceName, serverId);
 	let command = "";
 	if (resourceType === "service") {
-		if (resourceName === "dokploy") {
-			command = `docker service update --force --image ${personalImage(version ?? PERSONAL_VERSION)} ${resourceName}`;
-		} else {
-			command = `docker service update --force ${resourceName}`;
-		}
+		// Restart the exact deployed image, including unpublished local builds.
+		command = `docker service update --force ${resourceName}`;
 	} else if (resourceType === "standalone") {
 		command = `docker restart ${resourceName}`;
 	} else {
@@ -408,7 +500,6 @@ export const checkPortInUse = async (
 };
 
 export const writeTraefikSetup = async (input: TraefikOptions) => {
-	await restoreInterruptedTraefik(input.serverId);
 	const resourceType = await getDockerResourceType(
 		"dokploy-traefik",
 		input.serverId,
@@ -572,7 +663,7 @@ export const reconnectServicesToTraefik = async (serverId?: string) => {
 	let commands = "";
 
 	for (const compose of composeResult) {
-		commands += `docker network connect ${compose.appName} $(docker ps --filter "name=dokploy-traefik" -q) >/dev/null 2>&1\n`;
+		commands += `docker network connect ${compose.appName} $(docker ps --filter "name=dokploy-traefik" -q) >/dev/null 2>&1 || true\n`;
 	}
 
 	if (serverId) {
@@ -580,4 +671,46 @@ export const reconnectServicesToTraefik = async (serverId?: string) => {
 	} else {
 		await execAsync(commands);
 	}
+};
+
+export const keepTraefikServiceConnected = async () => {
+	const reconnect = () =>
+		reconnectServicesToTraefik().catch((error) =>
+			console.error("Failed to reconnect isolated networks to Traefik", error),
+		);
+	const watch = async () => {
+		try {
+			const standalone = await docker
+				.getContainer("dokploy-traefik")
+				.inspect()
+				.then(
+					() => true,
+					() => false,
+				);
+			if (standalone) return;
+
+			const events = await docker.getEvents({
+				filters: {
+					type: ["container"],
+					event: ["start"],
+					label: ["com.docker.swarm.service.name=dokploy-traefik"],
+				},
+			});
+			let stopped = false;
+			const restart = () => {
+				if (stopped) return;
+				stopped = true;
+				setTimeout(watch, 5000);
+			};
+			events.on("data", reconnect);
+			events.on("error", restart);
+			events.on("end", restart);
+			events.on("close", restart);
+			await reconnect();
+		} catch (error) {
+			console.error("Failed to watch the Traefik service", error);
+			setTimeout(watch, 5000);
+		}
+	};
+	await watch();
 };

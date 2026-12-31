@@ -1,13 +1,22 @@
 import { z } from "zod";
+import { domainPath } from "./domain";
 
-export const previewDomainTemplateSchema = z.object({
-	serviceName: z.string().trim().min(1),
-	port: z.number().int().min(1).max(65535),
-	path: z.string().default("/"),
-	https: z.boolean(),
-	certificateType: z.enum(["letsencrypt", "none", "custom"]),
-	customCertResolver: z.string().nullable().optional(),
-});
+export const previewDomainTemplateSchema = z
+	.object({
+		serviceName: z.string().trim().min(1),
+		port: z.number().int().min(1).max(65535),
+		path: domainPath.min(1).default("/"),
+		https: z.boolean(),
+		certificateType: z.enum(["letsencrypt", "none", "custom"]),
+		customCertResolver: z.string().trim().nullable().optional(),
+	})
+	.refine(
+		(input) => input.certificateType !== "custom" || !!input.customCertResolver,
+		{
+			path: ["customCertResolver"],
+			message: "A custom certificate resolver is required",
+		},
+	);
 export type PreviewDomainTemplate = z.infer<typeof previewDomainTemplateSchema>;
 export const previewDomainsSchema = z
 	.array(previewDomainTemplateSchema)

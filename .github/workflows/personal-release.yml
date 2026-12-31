@@ -39,7 +39,7 @@ jobs:
       - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
         with:
-          node-version: 24.22.1
+          node-version: 26.15.1
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - name: Check release metadata
@@ -65,7 +65,7 @@ jobs:
           pnpm typecheck
       - name: Regression tests
         run: |
-          pnpm --filter=dokploy test --run __test__/compose __test__/deploy/github-webhook-handler.test.ts __test__/deploy/preview-build-server.test.ts __test__/git-provider/github-clone-host.test.ts __test__/queues/in-memory-queue.test.ts __test__/utils/personal-release.test.ts __test__/api/update-server.test.ts
+          pnpm -C apps/dokploy test --run __test__/compose __test__/deploy/github-webhook-handler.test.ts __test__/deploy/preview-build-server.test.ts __test__/git-provider/github-clone-host.test.ts __test__/queues/in-memory-queue.test.ts __test__/utils/personal-release.test.ts __test__/api/update-server.test.ts __test__/wss/container-ownership.test.ts __test__/permissions/domain-restriction.test.ts
       - name: Real upstream to personal PostgreSQL upgrade
         env:
           DATABASE_URL: postgres://test:test@localhost:5432/personal_upgrade
@@ -192,9 +192,9 @@ jobs:
           docker swarm init
           docker network create --driver overlay dokploy-network
           docker run --rm --network host -e DATABASE_URL=postgres://test:test@localhost:5432/smoke \
-            "ghcr.io/okunamayanad/dokploy:$VERSION" node dist/migration.mjs
+            "ghcr.io/okunamayanad/dokploy:$VERSION" node dist-server/migration.mjs
           docker run --rm --network host -e DATABASE_URL=postgres://test:test@localhost:5432/smoke \
-            "ghcr.io/okunamayanad/dokploy:$VERSION" node dist/migration.mjs
+            "ghcr.io/okunamayanad/dokploy:$VERSION" node dist-server/migration.mjs
           docker run -d --name personal-smoke --network host \
             -e DATABASE_URL=postgres://test:test@localhost:5432/smoke \
             -e RELEASE_TAG=personal \
