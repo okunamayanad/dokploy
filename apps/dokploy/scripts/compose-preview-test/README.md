@@ -14,7 +14,7 @@ The installation does not mount the host's Docker socket. All Swarm, Traefik,
 application and preview resources are created inside the nested engine.
 
 The local HTTPS GitHub fixture serves installation tokens, collaborator responses,
-PR comments and a real Git repository with `refs/pull/*/head`. It never sends
+PR comments, authenticated Git LFS downloads and a real Git repository with `refs/pull/*/head`. It never sends
 requests or comments to GitHub. Run the automated integration scenario:
 
 ```sh
@@ -26,7 +26,7 @@ docker compose -f apps/dokploy/scripts/compose-preview-test/compose.yml exec -e 
 Start with fresh test volumes for a repeat run: the scenario intentionally changes
 PR 101 and closes PR 102. The generated fixture credentials remain inside the
 disposable `app-data` volume. The application account is `preview@example.test`;
-its generated password is the `token` value in `.docker/fixture/state.json` inside
+its generated password is `Aa1!` followed by the `token` value in `.docker/fixture/state.json` inside
 the app container. Do not reuse this account or its credentials elsewhere.
 
 This validates real PostgreSQL migrations, authentication, webhook verification,

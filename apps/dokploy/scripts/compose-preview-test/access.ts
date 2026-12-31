@@ -25,7 +25,7 @@ await db
 		userId: "integration-outsider",
 		accountId: "integration-outsider",
 		providerId: "credential",
-		password: await hash(state.token, 10),
+		password: await hash(`Aa1!${state.token}`, 10),
 		createdAt: now,
 		updatedAt: now,
 	})
@@ -58,7 +58,7 @@ const login = await fetch("http://localhost:3000/api/auth/sign-in/email", {
 	},
 	body: JSON.stringify({
 		email: "outsider@example.test",
-		password: state.token,
+		password: `Aa1!${state.token}`,
 	}),
 });
 assert.equal(login.status, 200, await login.text());
@@ -73,9 +73,24 @@ const session = await fetch("http://localhost:3000/api/auth/get-session", {
 assert.equal(session.user?.email, "outsider@example.test");
 assert.equal(session.session?.activeOrganizationId, "integration-other-org");
 const previewId = result.previewDeploymentId;
+const preview = await db.query.previewDeployments.findFirst({
+	where: (p, { eq }) => eq(p.previewDeploymentId, previewId),
+	with: { domain: true },
+});
+assert.ok(preview?.domain);
+const domainId = preview.domain.domainId;
 for (const [procedure, input, mutation] of [
 	["previewDeployment.all", { composeId: "integration-compose" }, false],
 	["previewDeployment.one", { previewDeploymentId: previewId }, false],
+	["deployment.allByType", { id: previewId, type: "previewDeployment" }, false],
+	["domain.one", { domainId }, false],
+	["domain.toggleEnable", { domainId }, true],
+	["domain.delete", { domainId }, true],
+	[
+		"docker.getContainersByAppNameMatch",
+		{ appName: preview.appName, appType: "docker-compose" },
+		false,
+	],
 	["previewDeployment.redeploy", { previewDeploymentId: previewId }, true],
 	["previewDeployment.delete", { previewDeploymentId: previewId }, true],
 	[

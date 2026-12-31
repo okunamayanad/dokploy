@@ -58,7 +58,7 @@ services:
         until curl --cacert "$$NODE_EXTRA_CA_CERTS" -fsS https://github.fixture.test:14443/health; do sleep 1; done
         pnpm exec tsx migration.ts
         pnpm exec tsx scripts/compose-preview-test/bootstrap.ts
-        exec pnpm exec tsx server/server.ts
+        exec node server/dev.mjs
     volumes:
       - engine-socket:/var/run
       - app-data:/workspace/apps/dokploy/.docker

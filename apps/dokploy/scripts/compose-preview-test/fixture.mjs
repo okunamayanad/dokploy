@@ -1,7 +1,7 @@
 // Local GitHub API fixture. Git, TLS, PostgreSQL and Docker are real; no requests
 // or comments are sent to GitHub. Run only inside the disposable test install.
 import { execFileSync } from "node:child_process";
-import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import {
 	existsSync,
 	mkdirSync,
@@ -57,6 +57,8 @@ if (!existsSync(stateFile)) {
 	);
 }
 const state = JSON.parse(readFileSync(stateFile, "utf8"));
+const lfsFile = Buffer.from("private LFS asset\n");
+const oid = createHash("sha256").update(lfsFile).digest("hex");
 const work = join(root, "work");
 const repos = join(root, "repos");
 const bare = join(repos, "acme", "preview.git");
@@ -71,11 +73,14 @@ if (!existsSync(bare)) {
 	mkdirSync(work, { recursive: true });
 	mkdirSync(join(repos, "acme"), { recursive: true });
 	git(["init", "-b", "main"]);
+	git(["lfs", "install", "--local"]);
+	git(["lfs", "track", "*.bin"]);
+	writeFileSync(join(work, "artifact.bin"), lfsFile);
 	git(["config", "user.name", "Preview Integration Test"]);
 	git(["config", "user.email", "preview@example.test"]);
 	writeFileSync(
 		join(work, "Dockerfile"),
-		'FROM busybox:1.37.0\nCOPY index.html /www/index.html\nCMD ["sh", "-c", "echo $DEPLOYMENT > /data/mode; exec httpd -f -p 8080 -h /www"]\n',
+		'FROM busybox:1.37.0\nCOPY index.html artifact.bin /www/\nCMD ["sh", "-c", "echo $DEPLOYMENT > /data/mode; exec httpd -f -p 8080 -h /www"]\n',
 	);
 	writeFileSync(
 		join(work, "compose.yml"),
@@ -92,6 +97,9 @@ if (!existsSync(bare)) {
       traefik.enable: "true"
       traefik.http.routers.fixture-production.rule: Host(\`production.example.test\`)
       traefik.http.services.fixture-production.loadbalancer.server.port: "8080"
+  api:
+    image: busybox:1.37.0
+    command: ["sh", "-c", "mkdir -p /www && echo api-response > /www/index.html && exec httpd -f -p 9090 -h /www"]
 volumes:
   data:
     name: preview-test-production-data
@@ -180,6 +188,7 @@ const server = createServer(
 			git(["checkout", "main"]);
 			return json({ updated: true });
 		}
+		if (/\/pulls\/\d+$/.test(url.pathname)) return json({ state: "open" });
 		if (url.pathname.endsWith("/access_tokens"))
 			return json(
 				{
@@ -212,6 +221,48 @@ const server = createServer(
 			return json(comment);
 		}
 		if (url.pathname.startsWith("/acme/preview.git/")) {
+			const expected = Buffer.from(`oauth2:${state.token}`).toString("base64");
+			if (req.headers.authorization !== `Basic ${expected}`) {
+				res.setHeader("WWW-Authenticate", 'Basic realm="private-fixture"');
+				return json({ message: "Authentication required" }, 401);
+			}
+			if (url.pathname.endsWith("/info/lfs/objects/batch")) {
+				const batch = JSON.parse(input.toString());
+				if (batch.operation !== "download" || batch.objects?.[0]?.oid !== oid)
+					return json({ message: "Unexpected object" }, 400);
+				res.writeHead(200, { "Content-Type": "application/vnd.git-lfs+json" });
+				return res.end(
+					JSON.stringify({
+						transfer: "basic",
+						objects: [
+							{
+								oid,
+								size: lfsFile.length,
+								authenticated: true,
+								actions: {
+									download: {
+										href: `https://github.fixture.test:14443/acme/preview.git/blob/${oid}`,
+										header: { Authorization: `Basic ${expected}` },
+									},
+								},
+							},
+						],
+					}),
+				);
+			}
+			if (url.pathname.endsWith(`/blob/${oid}`)) {
+				if (
+					req.rawHeaders.filter((h) => h.toLowerCase() === "authorization")
+						.length !== 1
+				)
+					return json({ message: "Duplicate LFS auth header" }, 400);
+				res.writeHead(200, {
+					"Content-Type": "application/octet-stream",
+					"Content-Length": lfsFile.length,
+				});
+				return res.end(lfsFile);
+			}
+
 			try {
 				const output = execFileSync("git", ["http-backend"], {
 					input,

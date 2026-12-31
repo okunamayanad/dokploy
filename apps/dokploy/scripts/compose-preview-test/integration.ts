@@ -34,7 +34,7 @@ const pause = () => new Promise((resolve) => setTimeout(resolve, 1000));
 const previews = () =>
 	db.query.previewDeployments.findMany({
 		where: eq(previewDeployments.composeId, "integration-compose"),
-		with: { domain: true },
+		with: { domain: true, domains: true },
 	});
 const waitFor = async (
 	condition: () => Promise<boolean>,
@@ -105,7 +105,7 @@ try {
 			},
 			body: JSON.stringify({
 				email: "preview@example.test",
-				password: state.token,
+				password: `Aa1!${state.token}`,
 				name: "Preview",
 				lastName: "Test",
 			}),
@@ -176,6 +176,15 @@ try {
 			previewEnv: "DEPLOYMENT=preview",
 			previewServiceName: "web",
 			previewPort: 8080,
+			previewDomains: [
+				{
+					serviceName: "api",
+					port: 9090,
+					path: "/",
+					https: false,
+					certificateType: "none",
+				},
+			],
 			previewWildcard: "*.example.test",
 			previewLimit: 2,
 			isPreviewDeploymentsActive: true,
@@ -238,11 +247,18 @@ try {
 		throw new Error(`Preview HTTP unavailable: ${host}`);
 	};
 	assert.match(await getPreview(first.domain.host), /preview-101-version-1/);
+	const api = first.domains.find((d) => d.serviceName === "api");
+	assert.ok(api);
+	assert.equal(first.domains.length, 2);
+	assert.notEqual(first.domain.host, api.host);
+	assert.match(await getPreview(api.host), /api-response/);
 	const firstContainers = JSON.parse(
 		run([
 			"ps",
 			"--filter",
 			`label=com.docker.compose.project=${first.appName}`,
+			"--filter",
+			"label=com.docker.compose.service=web",
 			"--format",
 			"json",
 		]),
@@ -263,6 +279,22 @@ try {
 	assert.notEqual(
 		run(["inspect", "-f", "{{(index .Mounts 0).Name}}", firstContainers.ID]),
 		"preview-test-production-data",
+	);
+	assert.equal(
+		run(["exec", firstContainers.ID, "cat", "/www/artifact.bin"]),
+		"private LFS asset",
+	);
+	assert.equal(
+		run([
+			"ps",
+			"-q",
+			"--filter",
+			`label=com.docker.compose.project=${first.appName}`,
+		]).split("\n").length,
+		2,
+	);
+	pass(
+		"Private Git and LFS authentication, two containers and separate web and API routes",
 	);
 	pass(
 		"Signed PR webhook → persisted preview → real fork PR ref checkout → image build → routed HTTP response",
@@ -288,6 +320,49 @@ try {
 		"Two simultaneous previews with distinct routes; new PR blocked at limit",
 	);
 
+	const login = await fetch("http://localhost:3000/api/auth/sign-in/email", {
+		method: "POST",
+		headers: {
+			"Content-Type": "application/json",
+			Origin: "http://localhost:3000",
+		},
+		body: JSON.stringify({
+			email: "preview@example.test",
+			password: `Aa1!${state.token}`,
+		}),
+	});
+	assert.equal(login.status, 200);
+	const cookie = login.headers
+		.getSetCookie()
+		.map((c) => c.split(";")[0])
+		.join("; ");
+	const changeDomain = (method: string, input: Record<string, unknown>) =>
+		fetch(`http://localhost:3000/api/trpc/domain.${method}`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Cookie: cookie },
+			body: JSON.stringify({ json: input }),
+		});
+	assert.equal(
+		(await changeDomain("delete", { domainId: first.domain.domainId })).status,
+		400,
+	);
+	const editedHost = "api-edited.example.test";
+	const edit = {
+		domainId: api.domainId,
+		host: editedHost,
+		serviceName: "api",
+		port: 9090,
+		path: "/",
+		https: false,
+		certificateType: "none",
+		customCertResolver: "",
+	};
+	assert.equal(
+		(await changeDomain("update", { ...edit, serviceName: "" })).status,
+		400,
+	);
+	const updated = await changeDomain("update", edit);
+	assert.equal(updated.status, 200, await updated.text());
 	await fetch("https://github.fixture.test:14443/fixture/advance", {
 		method: "POST",
 	});
@@ -317,6 +392,16 @@ try {
 		rebuild: true,
 	});
 	assert.match(await getPreview(first.domain.host), /preview-101-version-2/);
+	const rebuilt = (await previews()).find(
+		(p) => p.previewDeploymentId === first.previewDeploymentId,
+	)!;
+	assert.equal(rebuilt.domains.length, 2);
+	assert.ok(
+		rebuilt.domains.some(
+			(d) => d.domainId === api.domainId && d.host === editedHost,
+		),
+	);
+	assert.match(await getPreview(editedHost), /api-response/);
 	pass(
 		"PR synchronize updates existing URL at limit; cached-code rebuild succeeds",
 	);
